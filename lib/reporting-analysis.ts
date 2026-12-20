@@ -1,4 +1,5 @@
 import { clientFromFilename, createClientResolver, manualClientAliases, normalizeClientName, similarToken } from './client-name'
+import { isPole1ClientLabel, pole1ClientLabel } from './pole1-clients'
 import { formatMonthLabel, monthKeyOfDate, parsePeriodKey, periodFromFilename, recordPeriod, sheetMonths, toMonthKey } from './production-period'
 import type { Analysis, Control, Employee, Issue, ParsedSheet, Production, ProductionFileInfo, Status } from './reporting-types'
 
@@ -130,10 +131,10 @@ export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], alia
       if (isTotalRow(record)) continue
       const raw = text(get(record, sheet.mapping, 'client'))
       if (!raw) continue
-      const canonical = aliasLookup.get(normalizeClientName(raw)) || raw
+      const group = sheet.mapping.clientGroup ? text(get(record, sheet.mapping, 'clientGroup')) : ''
+      const canonical = pole1ClientLabel(raw, group) || aliasLookup.get(normalizeClientName(raw)) || raw
       const stat = clientStats.get(canonical) || { count: 0, groups: new Set<string>(), inPole1: false }
       stat.count++
-      const group = sheet.mapping.clientGroup ? text(get(record, sheet.mapping, 'clientGroup')) : ''
       if (group) stat.groups.add(group)
       const cs = text(get(record, sheet.mapping, 'cs'))
       const id = text(get(record, sheet.mapping, 'employeeId'))
@@ -151,16 +152,19 @@ export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], alia
   const hasProductionClients = clientCandidates.length > 0
 
   const productionClientCache = new Map<string, string>()
-  const resolveProductionClient = (rawClient: string, sheet: ParsedSheet): string => {
+  const resolveProductionClient = (rawClient: string, sheet: ParsedSheet, rawGroup = ''): string => {
     const raw = rawClient.trim()
+    const pole1 = pole1ClientLabel(raw, rawGroup)
+    if (pole1) return pole1
     if (sheet.mapping.client && raw) {
-      const cached = productionClientCache.get(raw)
+      const cacheKey = `${raw}\u0000${rawGroup}`
+      const cached = productionClientCache.get(cacheKey)
       if (cached) return cached
       const aliased = aliasLookup.get(normalizeClientName(raw))
       const result = aliased
         ? (clientStats.has(aliased) ? aliased : resolveClient(aliased, false) || aliased)
         : (clientStats.has(raw) ? raw : resolveClient(raw, false) || raw)
-      productionClientCache.set(raw, result)
+      productionClientCache.set(cacheKey, result)
       return result
     }
     return clientFromFilename(sheet.source, employeeNoise) || 'Client non renseigné'
@@ -173,11 +177,13 @@ export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], alia
     if (cached) return cached
     let result: { client: string; matched: boolean } | null = null
     if (hasClientColumn && rawClient.trim()) {
-      const aliased = aliasLookup.get(normalizeClientName(rawClient))
-      if (aliased) result = { client: clientStats.has(aliased) ? aliased : resolveClient(aliased, false) || aliased, matched: true }
+      const pole1 = pole1ClientLabel(rawClient)
+      if (pole1) result = { client: pole1, matched: true }
       else {
-        const match = resolveClient(rawClient, false)
-        if (match) result = { client: match, matched: true }
+        const aliased = aliasLookup.get(normalizeClientName(rawClient))
+        const resolved = aliased ? (clientStats.has(aliased) ? aliased : resolveClient(aliased, false) || aliased) : resolveClient(rawClient, false)
+        if (aliased) result = { client: resolved || aliased, matched: true }
+        else if (resolved) result = { client: resolved, matched: true }
       }
     }
     if (!result) {
@@ -186,11 +192,16 @@ export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], alia
         if (match) { result = { client: match, matched: true }; break }
       }
     }
+    if (result) {
+      const pole1 = pole1ClientLabel(result.client)
+      if (pole1) result = { ...result, client: pole1 }
+    }
     if (!result) {
       const filenameLabel = clientFromFilename(source, employeeNoise)
+      const pole1 = pole1ClientLabel(filenameLabel)
       result = filenameLabel
-        ? { client: filenameLabel, matched: !hasProductionClients }
-        : rawClient.trim() ? { client: rawClient.trim(), matched: false } : { client: 'Client non renseigné', matched: false }
+        ? { client: pole1 || filenameLabel, matched: !hasProductionClients }
+        : rawClient.trim() ? { client: pole1ClientLabel(rawClient) || rawClient.trim(), matched: false } : { client: 'Client non renseigné', matched: false }
     }
     controlClientCache.set(cacheKey, result)
     return result
@@ -279,6 +290,7 @@ export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], alia
 
   const excludedCs = new Map<string, { source: string; sheet: string; rows: number }>()
   const outOfScope = new Map<string, { source: string; sheet: string; rows: number; volume: number }>()
+  const outOfClientScope = new Map<string, { source: string; sheet: string; rows: number; volume: number }>()
   const unknownControlEmployees = new Map<string, { source: string; label: string; count: number; reason: string }>()
   const productionContracts = new Map<string, number>()
   const productionRowSeen = new Map<string, { source: string; row: number }>()
@@ -334,7 +346,17 @@ export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], alia
         const date = dateValue(get(record, sheet.mapping, 'date'))
         if (sheet.mapping.date && !date) issues.push({ source: sheet.source, row: rowNumber, type: 'Date absente ou invalide', detail: 'La ligne sera incluse uniquement dans les périodes globales, sans date précise.' })
         const contract = text(get(record, sheet.mapping, 'contract'))
-        const client = resolveProductionClient(text(get(record, sheet.mapping, 'client')), sheet)
+        const rawClientValue = get(record, sheet.mapping, 'client')
+        const rawClientText = text(rawClientValue)
+        const rawClientGroup = sheet.mapping.clientGroup ? text(get(record, sheet.mapping, 'clientGroup')) : ''
+        const client = resolveProductionClient(rawClientText, sheet, rawClientGroup)
+        const allowedClient = !hasProductionClients || Boolean(pole1ClientLabel(rawClientText, rawClientGroup) || pole1ClientLabel(client) || isPole1ClientLabel(client))
+        if (!allowedClient) {
+          const entry = outOfClientScope.get(sheetKey) || { source: sheet.source, sheet: sheet.sheet, rows: 0, volume: 0 }
+          entry.rows++; entry.volume += volume
+          outOfClientScope.set(sheetKey, entry)
+          continue
+        }
         if (contract) {
           const key = `${normalize(client)}|${normalize(contract)}|${normalize(employee.id)}|${dateKey(date)}`
           const previousRow = productionContracts.get(key)
@@ -397,6 +419,7 @@ export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], alia
 
   excludedCs.forEach(({ source, sheet, rows }) => issues.push({ source, type: 'Lignes hors périmètre', detail: `${rows} ligne(s) de la feuille « ${sheet} » écartée(s) : le CS ne correspond pas exactement à CENTRE DE GESTION CONTRATS.` }))
   outOfScope.forEach(({ source, sheet, rows, volume }) => issues.push({ source, type: 'Lignes hors périmètre Pôle 1', detail: `${rows} ligne(s) de la feuille « ${sheet} » écartée(s) : collaborateur hors liste Pôle 1 (volume exclu : ${volume.toLocaleString('fr-FR')}).` }))
+  outOfClientScope.forEach(({ source, sheet, rows, volume }) => issues.push({ source, type: 'Lignes hors périmètre clients Pôle 1', detail: `${rows} ligne(s) de la feuille « ${sheet} » écartée(s) : client hors liste des clients Pôle 1 (volume exclu : ${volume.toLocaleString('fr-FR')}).` }))
   crossSourceProductionDuplicates.forEach(({ source, other, rows, volume }) => issues.push({ source, type: 'Doublon potentiel', detail: `${rows} ligne(s) de production déjà présente(s) dans « ${other} » (volume exclu : ${volume.toLocaleString('fr-FR')}) : ignorée(s) pour éviter un double comptage.` }))
   unknownControlEmployees.forEach(({ source, label, count, reason }) => {
     const detail = reason === 'ambiguous'
@@ -437,7 +460,18 @@ export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], alia
       }
     }
   }
-  const scopedControls = controls.filter(item => employeeById.has(normalize(item.employeeId)))
+  const outOfClientControls = new Map<string, { source: string; rows: number }>()
+  const scopedControls = controls.filter(item => {
+    if (!employeeById.has(normalize(item.employeeId))) return false
+    const mapped = pole1ClientLabel(item.client)
+    if (mapped) { item.client = mapped; return true }
+    if (isPole1ClientLabel(item.client)) return true
+    if (!hasProductionClients) return true
+    const entry = outOfClientControls.get(item.source) || { source: item.source, rows: 0 }
+    entry.rows++; outOfClientControls.set(item.source, entry)
+    return false
+  })
+  outOfClientControls.forEach(({ source, rows }) => issues.push({ source, type: 'Contrôles hors périmètre clients Pôle 1', detail: `${rows} contrôle(s) écarté(s) : client hors liste des clients Pôle 1.` }))
   if (hasProductionClients) {
     const stillUnresolved = new Set(scopedControls.filter(item => !clientStats.has(item.client)).map(item => item.source))
     for (const [source, issue] of pendingClientIssues) {

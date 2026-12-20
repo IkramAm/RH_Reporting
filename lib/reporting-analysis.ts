@@ -1,7 +1,8 @@
 import { clientFromFilename, createClientResolver, manualClientAliases, normalizeClientName, similarToken } from './client-name'
+import { normalizeCancellationSource, UNKNOWN_CANCELLATION_SOURCE } from './cancellations'
 import { isPole1ClientLabel, pole1ClientLabel } from './pole1-clients'
 import { formatMonthLabel, monthKeyOfDate, parsePeriodKey, periodFromFilename, recordPeriod, sheetMonths, toMonthKey } from './production-period'
-import type { Analysis, Control, Employee, Issue, ParsedSheet, Production, ProductionFileInfo, Status } from './reporting-types'
+import type { Analysis, Cancellation, CancellationFileInfo, Control, Employee, Issue, ParsedSheet, Production, ProductionFileInfo, Status } from './reporting-types'
 
 const CS_TARGET = normalizeTarget('CENTRE DE GESTION CONTRATS')
 function normalizeTarget(value: string) { return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() }
@@ -73,12 +74,29 @@ const dateKey = (date: Date | null) => date ? `${date.getFullYear()}-${date.getM
 const periodFields = (record: Record<string, unknown>, mapping: Record<string, string>, date: Date | null) => {
   const key = recordPeriod(record, mapping) || monthKeyOfDate(date)
   const period = parsePeriodKey(key)
-  if (period) return { year: period.year, month: period.month, monthKey: period.key }
+  const limit = toMonthKey(new Date().getFullYear(), new Date().getMonth() + 1)
+  if (period && period.key <= limit) return { year: period.year, month: period.month, monthKey: period.key }
   return { year: date ? date.getFullYear() : null, month: date ? date.getMonth() + 1 : null, monthKey: date ? toMonthKey(date.getFullYear(), date.getMonth() + 1) : '' }
 }
 
 export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], aliases: Record<string, string> = {}): Analysis {
   const issues: Issue[] = [], production: Production[] = [], controls: Control[] = [], centreProduction: Production[] = []
+  const currentMonthKey = toMonthKey(new Date().getFullYear(), new Date().getMonth() + 1)
+  const futureDates = new Map<string, { source: string; sheet: string; label: string; count: number; samples: Set<string> }>()
+  const flagFutureDate = (scope: 'production' | 'control' | 'cancellation', source: string, sheet: string, date: Date) => {
+    const key = `${scope}\u0000${source}\u0000${sheet}`
+    const entry = futureDates.get(key) || { source, sheet, label: scope === 'production' ? 'ligne(s) de production' : scope === 'control' ? 'contrôle(s)' : 'annulation(s)', count: 0, samples: new Set<string>() }
+    entry.count++
+    if (entry.samples.size < 4 && !entry.samples.has(date.toLocaleDateString('fr-FR'))) entry.samples.add(date.toLocaleDateString('fr-FR'))
+    futureDates.set(key, entry)
+  }
+  const rowDate = (raw: unknown, scope: 'production' | 'control' | 'cancellation', source: string, sheet: string): { date: Date | null; future: boolean } => {
+    const parsed = dateValue(raw)
+    if (!parsed) return { date: null, future: false }
+    const month = monthKeyOfDate(parsed)
+    if (month && month > currentMonthKey) { flagFutureDate(scope, source, sheet, parsed); return { date: null, future: true } }
+    return { date: parsed, future: false }
+  }
   const configured = employees.filter(employee => employee.id.trim())
   const idCounts = new Map<string, number>()
   configured.forEach(employee => idCounts.set(normalize(employee.id), (idCounts.get(normalize(employee.id)) || 0) + 1))
@@ -227,7 +245,7 @@ export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], alia
       if (sheet.mapping.volume && !text(rawVolume)) continue
       const volume = sheet.mapping.volume ? numberValue(rawVolume) : 1
       if (!(volume > 0)) continue
-      const date = dateValue(get(record, sheet.mapping, 'date'))
+      const { date } = rowDate(get(record, sheet.mapping, 'date'), 'production', sheet.source, sheet.sheet)
       const employeeId = text(get(record, sheet.mapping, 'employeeId'))
       const employee = employeeName(record, sheet.mapping)
       const contract = text(get(record, sheet.mapping, 'contract'))
@@ -299,7 +317,7 @@ export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], alia
   const controlSignatures = new Set<string>()
 
   const fileNameKey = (path: string) => (path.split(/[\\/]/).pop() || path).toLowerCase()
-  const hasRealFile = (target: string) => sheets.some(other => (other.kind === 'production' || other.kind === 'control') && fileNameKey(other.source) === fileNameKey(target))
+  const hasRealFile = (target: string) => sheets.some(other => (other.kind === 'production' || other.kind === 'control' || other.kind === 'cancellation') && fileNameKey(other.source) === fileNameKey(target))
   for (const sheet of sheets) {
     if (sheet.kind === 'shortcut') {
       if (!hasRealFile(sheet.targetName || sheet.source)) issues.push({ source: sheet.originSource || sheet.source, type: 'Raccourci OneDrive à charger', detail: `« ${sheet.targetName || sheet.source} » est un raccourci OneDrive/SharePoint (.url) : son contenu n’est pas lisible directement par le navigateur. Téléchargez le classeur via le lien fourni puis importez-le (ou importez le dossier synchronisé) : il remplacera ce raccourci.` })
@@ -343,8 +361,8 @@ export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], alia
         if (sheet.mapping.volume && typeof rawVolume !== 'number' && !validVolumeText) { issues.push({ source: sheet.source, row: rowNumber, type: 'Volume invalide', detail: `Valeur de volume non numérique : ${rawVolumeText}` }); continue }
         const volume = sheet.mapping.volume ? numberValue(rawVolume) : 1
         if (volume < 0) { issues.push({ source: sheet.source, row: rowNumber, type: 'Volume invalide', detail: `Volume négatif : ${volume}` }); continue }
-        const date = dateValue(get(record, sheet.mapping, 'date'))
-        if (sheet.mapping.date && !date) issues.push({ source: sheet.source, row: rowNumber, type: 'Date absente ou invalide', detail: 'La ligne sera incluse uniquement dans les périodes globales, sans date précise.' })
+        const { date, future: productionDateFuture } = rowDate(get(record, sheet.mapping, 'date'), 'production', sheet.source, sheet.sheet)
+        if (sheet.mapping.date && !date && !productionDateFuture) issues.push({ source: sheet.source, row: rowNumber, type: 'Date absente ou invalide', detail: 'La ligne sera incluse uniquement dans les périodes globales, sans date précise.' })
         const contract = text(get(record, sheet.mapping, 'contract'))
         const rawClientValue = get(record, sheet.mapping, 'client')
         const rawClientText = text(rawClientValue)
@@ -392,8 +410,8 @@ export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], alia
         }
         const statusRaw = get(record, sheet.mapping, 'status'), status = toStatus(statusRaw)
         if (text(statusRaw) && status === 'À statuer') issues.push({ source: sheet.source, row: rowNumber, type: 'Statut inconnu', detail: text(statusRaw) })
-        const controlDate = dateValue(get(record, sheet.mapping, 'date'))
-        if (sheet.mapping.date && !controlDate) issues.push({ source: sheet.source, row: rowNumber, type: 'Date absente ou invalide', detail: 'Le contrôle reste inclus dans les périodes globales, sans date précise.' })
+        const { date: controlDate, future: controlDateFuture } = rowDate(get(record, sheet.mapping, 'date'), 'control', sheet.source, sheet.sheet)
+        if (sheet.mapping.date && !controlDate && !controlDateFuture) issues.push({ source: sheet.source, row: rowNumber, type: 'Date absente ou invalide', detail: 'Le contrôle reste inclus dans les périodes globales, sans date précise.' })
         if (id && name) {
           const nameMatch = findEmployee('', name).employee
           if (nameMatch && normalize(nameMatch.id) !== normalize(returnEmployee.id)) issues.push({ source: sheet.source, row: rowNumber, type: 'Matricule et nom divergents', detail: `Le matricule ${id} et le nom « ${name} » désignent des collaborateurs différents.` })
@@ -478,6 +496,197 @@ export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], alia
       if (stillUnresolved.has(source)) issues.push({ source, row: issue.row, type: 'Client du fichier à vérifier', detail: issue.detail })
     }
   }
+
+  const cancellations: Cancellation[] = []
+  const cancellationFiles: CancellationFileInfo[] = []
+  const cancellationName = (record: Record<string, unknown>, mapping: Record<string, string>) => {
+    const full = text(get(record, mapping, 'employee'))
+    const first = text(get(record, mapping, 'firstName'))
+    const last = text(get(record, mapping, 'lastName'))
+    if (full && mapping.employee && mapping.lastName && mapping.employee === mapping.lastName && first) return [last || full, first].filter(Boolean).join(' ')
+    return full || [last, first].filter(Boolean).join(' ')
+  }
+  const resolveCancellationEmployee = (id: string, name: string): { employee?: Employee; unknownReason?: 'ambiguous' | 'not-found' | 'empty' } => {
+    const idKey = normalize(id)
+    if (idKey) {
+      const match = employeeById.get(idKey)
+      return match ? { employee: match } : { unknownReason: 'not-found' }
+    }
+    const nameTokens = String(name ?? '').split(/[\s|;,\-–—/]+/).filter(Boolean)
+    for (const token of nameTokens) {
+      const key = normalize(token)
+      if (key && employeeById.has(key)) return { employee: employeeById.get(key) }
+    }
+    if (nameTokens.some(token => /[a-z]/i.test(token) && /\d/.test(token))) return { unknownReason: 'not-found' }
+    return findEmployee('', name)
+  }
+  const cancellationSeen = new Map<string, { source: string; sheet: string; row: number }>()
+  const cancelDuplicates = new Map<string, { source: string; sheet: string; rows: number }>()
+  const cancelUnknownEmployees = new Map<string, { source: string; sheet: string; label: string; count: number; reason: string }>()
+  const cancelNotExploitable = new Map<string, { source: string; sheet: string; rows: number }>()
+  const cancelMissingDates = new Map<string, { source: string; sheet: string; rows: number }>()
+  const cancelIncomplete = new Map<string, { source: string; sheet: string; noReason: number; noAction: number; noCancelledContract: number }>()
+  const cancelSourceToCheck = new Map<string, { source: string; sheet: string; count: number; values: Set<string> }>()
+  const cancelOutCs = new Map<string, { source: string; sheet: string; rows: number }>()
+  const cancelOutClients = new Map<string, { source: string; sheet: string; rows: number }>()
+  const cancelDivergent = new Map<string, { source: string; sheet: string; rows: number }>()
+  const bumpCancel = <T extends { rows: number }>(map: Map<string, T>, key: string, create: () => T) => {
+    const entry = map.get(key) || create()
+    entry.rows += 1
+    map.set(key, entry)
+  }
+  const cancellationSheetKey = (sheet: ParsedSheet) => `${sheet.source}\u0000${sheet.sheet}`
+
+  for (const sheet of sheets) {
+    if (sheet.kind !== 'cancellation' || sheet.headerRow < 0) continue
+    const sheetKey = cancellationSheetKey(sheet)
+    if (sheet.missing.length) issues.push({ source: sheet.source, type: 'Annulation — Colonnes manquantes', detail: `Feuille « ${sheet.sheet} » : ${sheet.missing.join(', ')}` })
+    for (const record of sheet.records) {
+      const rowNumber = Number(record.__row) || undefined
+      if (isTotalRow(record)) continue
+      const rawDate = get(record, sheet.mapping, 'date')
+      const { date, future: cancellationDateFuture } = rowDate(rawDate, 'cancellation', sheet.source, sheet.sheet)
+      const cancelledContract = text(get(record, sheet.mapping, 'cancelledContract'))
+      const newContract = text(get(record, sheet.mapping, 'newContract'))
+      if (!date && !cancelledContract && !newContract) {
+        bumpCancel(cancelNotExploitable, sheetKey, () => ({ source: sheet.source, sheet: sheet.sheet, rows: 0 }))
+        continue
+      }
+      const cs = sheet.mapping.cs ? text(get(record, sheet.mapping, 'cs')) : ''
+      if (sheet.mapping.cs && normalize(cs) !== CS_TARGET) {
+        bumpCancel(cancelOutCs, sheetKey, () => ({ source: sheet.source, sheet: sheet.sheet, rows: 0 }))
+        continue
+      }
+      const id = text(get(record, sheet.mapping, 'employeeId'))
+      const reportedName = cancellationName(record, sheet.mapping)
+      const found = resolveCancellationEmployee(id, reportedName)
+      const employee = found.employee
+      if (!employee) {
+        const label = id ? `matricule ${id}${reportedName ? ` (${reportedName})` : ''}` : reportedName
+        const key = `${sheetKey}\u0000${label || 'sans-collaborateur'}`
+        const entry = cancelUnknownEmployees.get(key) || { source: sheet.source, sheet: sheet.sheet, label, count: 0, reason: found.unknownReason || 'empty' }
+        entry.count++
+        cancelUnknownEmployees.set(key, entry)
+        continue
+      }
+      const matchedNameId = !id ? reportedName.split(/[\s|;,\-–—/]+/).find(token => normalize(token) === normalize(employee.id)) || '' : ''
+      const rawClient = sheet.mapping.client ? text(get(record, sheet.mapping, 'client')) : ''
+      const clientResolution = resolveControlClient(rawClient, sheet.source, Boolean(sheet.mapping.client))
+      let client = clientResolution.client
+      const mappedClient = pole1ClientLabel(client)
+      if (mappedClient) client = mappedClient
+      if (hasProductionClients && !isPole1ClientLabel(client)) {
+        bumpCancel(cancelOutClients, sheetKey, () => ({ source: sheet.source, sheet: sheet.sheet, rows: 0 }))
+        continue
+      }
+      if (id && reportedName) {
+        const nameMatch = findEmployee('', reportedName).employee
+        if (nameMatch && normalize(nameMatch.id) !== normalize(employee.id)) bumpCancel(cancelDivergent, sheetKey, () => ({ source: sheet.source, sheet: sheet.sheet, rows: 0 }))
+      }
+      const rawSource = text(get(record, sheet.mapping, 'source'))
+      const source = normalizeCancellationSource(rawSource)
+      if (source === UNKNOWN_CANCELLATION_SOURCE) {
+        const entry = cancelSourceToCheck.get(sheetKey) || { source: sheet.source, sheet: sheet.sheet, count: 0, values: new Set<string>() }
+        entry.count++
+        entry.values.add(rawSource || '(vide)')
+        cancelSourceToCheck.set(sheetKey, entry)
+      }
+      const reason = text(get(record, sheet.mapping, 'cancellationReason'))
+      const correctiveAction = text(get(record, sheet.mapping, 'correctiveAction'))
+      if (!date && !cancellationDateFuture) bumpCancel(cancelMissingDates, sheetKey, () => ({ source: sheet.source, sheet: sheet.sheet, rows: 0 }))
+      if (!reason || !correctiveAction || !cancelledContract) {
+        const entry = cancelIncomplete.get(sheetKey) || { source: sheet.source, sheet: sheet.sheet, noReason: 0, noAction: 0, noCancelledContract: 0 }
+        if (!reason) entry.noReason++
+        if (!correctiveAction) entry.noAction++
+        if (!cancelledContract) entry.noCancelledContract++
+        cancelIncomplete.set(sheetKey, entry)
+      }
+      const signature = [normalize(client), normalize(employee.id), dateKey(date), normalize(source), normalize(rawSource), normalize(reason), normalize(correctiveAction), normalize(cancelledContract), normalize(newContract)].join('|')
+      if (cancellationSeen.has(signature)) {
+        bumpCancel(cancelDuplicates, sheetKey, () => ({ source: sheet.source, sheet: sheet.sheet, rows: 0 }))
+        continue
+      }
+      cancellationSeen.set(signature, { source: sheet.source, sheet: sheet.sheet, row: rowNumber || 0 })
+      cancellations.push({
+        date,
+        client,
+        employee: [employee.name, employee.firstName].filter(Boolean).join(' '),
+        employeeId: employee.id,
+        source,
+        rawSource,
+        reason,
+        correctiveAction,
+        cancelledContract,
+        newContract,
+        hasReplacement: Boolean(newContract),
+        cs,
+        file: sheet.source,
+        sheet: sheet.sheet,
+        row: rowNumber || 0,
+        reportedEmployeeName: matchedNameId ? undefined : reportedName,
+        reportedEmployeeId: id || matchedNameId,
+        ...periodFields(record, sheet.mapping, date),
+      })
+    }
+  }
+
+  cancelNotExploitable.forEach(({ source, sheet, rows }) => issues.push({ source, type: 'Annulation — Ligne non exploitable', detail: `${rows} ligne(s) de la feuille « ${sheet} » écartée(s) : ni date valide ni numéro de contrat renseigné.` }))
+  cancelOutCs.forEach(({ source, sheet, rows }) => issues.push({ source, type: 'Annulation — Lignes hors périmètre CS', detail: `${rows} ligne(s) de la feuille « ${sheet} » écartée(s) : le CS ne correspond pas exactement à CENTRE DE GESTION CONTRATS.` }))
+  cancelOutClients.forEach(({ source, sheet, rows }) => issues.push({ source, type: 'Annulation — Lignes hors périmètre clients Pôle 1', detail: `${rows} ligne(s) de la feuille « ${sheet} » écartée(s) : client hors liste des clients Pôle 1.` }))
+  cancelUnknownEmployees.forEach(({ source, sheet, label, count, reason }) => {
+    const detail = reason === 'ambiguous'
+      ? `« ${label} » correspond à plusieurs collaborateurs configurés (${count} annulation(s) écartée(s), feuille « ${sheet} ») : précisez le nom ou le matricule.`
+      : label ? `« ${label} » ne correspond à aucun collaborateur du Pôle 1 configuré (${count} annulation(s) écartée(s), feuille « ${sheet} »).` : `${count} annulation(s) sans collaborateur identifiable écartée(s) (feuille « ${sheet} »).`
+    issues.push({ source, type: 'Annulation — Collaborateur non reconnu', detail })
+  })
+  cancelDivergent.forEach(({ source, sheet, rows }) => issues.push({ source, type: 'Annulation — Matricule et nom divergents', detail: `${rows} ligne(s) de la feuille « ${sheet} » : le matricule a été retenu comme identifiant principal, mais le nom renseigné désigne un autre collaborateur.` }))
+  cancelMissingDates.forEach(({ source, sheet, rows }) => issues.push({ source, type: 'Annulation — Date absente ou invalide', detail: `${rows} annulation(s) de la feuille « ${sheet} » conservée(s) sans date précise : incluses uniquement dans les périodes globales.` }))
+  cancelIncomplete.forEach(({ source, sheet, noReason, noAction, noCancelledContract }) => {
+    const parts = [noReason ? `${noReason} sans motif` : '', noAction ? `${noAction} sans action corrective` : '', noCancelledContract ? `${noCancelledContract} sans n° de contrat annulé` : ''].filter(Boolean)
+    if (parts.length) issues.push({ source, type: 'Annulation — Données incomplètes', detail: `Feuille « ${sheet} » : ${parts.join(', ')}.` })
+  })
+  cancelSourceToCheck.forEach(({ source, sheet, count, values }) => {
+    const sample = [...values].slice(0, 8).join(', ') + (values.size > 8 ? ', …' : '')
+    issues.push({ source, type: 'Annulation — Source à vérifier', detail: `Feuille « ${sheet} » : ${count} annulation(s) avec une source vide ou non reconnue (${sample}) classée(s) « Non renseignée / À vérifier ».` })
+  })
+  cancelDuplicates.forEach(({ source, sheet, rows }) => issues.push({ source, type: 'Annulation — Doublon ignoré', detail: `${rows} ligne(s) identique(s) de la feuille « ${sheet} » non recomptée(s) pour éviter un double comptage.` }))
+
+  const returnFileSources = new Map<string, ParsedSheet[]>()
+  for (const sheet of sheets) {
+    if (sheet.kind !== 'control' && sheet.kind !== 'cancellation') continue
+    returnFileSources.set(sheet.source, [...(returnFileSources.get(sheet.source) || []), sheet])
+  }
+  const retainedCancellationCounts = new Map<string, number>()
+  for (const item of cancellations) retainedCancellationCounts.set(item.file, (retainedCancellationCounts.get(item.file) || 0) + 1)
+  for (const [source, fileSheets] of returnFileSources) {
+    const cancelSheets = fileSheets.filter(sheet => sheet.kind === 'cancellation')
+    const rows = retainedCancellationCounts.get(source) || 0
+    if (!cancelSheets.length) {
+      cancellationFiles.push({ source, sheetCount: 0, sheets: [], rows: 0, status: 'Aucune feuille Annulation', detail: 'Ce fichier RETOUR ne contient aucune feuille Annulation exploitable (non bloquant).' })
+      continue
+    }
+    const sheetNames = cancelSheets.map(sheet => sheet.sheet)
+    const readable = cancelSheets.filter(sheet => sheet.headerRow >= 0)
+    if (!readable.length) {
+      cancellationFiles.push({ source, sheetCount: cancelSheets.length, sheets: sheetNames, rows: 0, status: 'Sans en-tête exploitable', detail: `Feuille(s) ${sheetNames.map(name => `« ${name} »`).join(', ')} : aucune ligne d’en-têtes exploitable.` })
+      continue
+    }
+    const recordCount = readable.reduce((sum, sheet) => sum + sheet.records.length, 0)
+    const missingColumns = [...new Set(cancelSheets.flatMap(sheet => sheet.missing))]
+    let status: CancellationFileInfo['status'] = 'Exploitée'
+    let detail = `${rows} annulation(s) retenue(s)`
+    if (rows === 0 && recordCount === 0) {
+      status = 'Vide'
+      detail = 'Feuille Annulation présente, mais aucune ligne de données.'
+    } else if (rows === 0) {
+      status = 'Aucune ligne retenue'
+      detail = 'Lignes présentes dans la feuille Annulation, mais aucune retenue après contrôles (voir la section Anomalies).'
+    }
+    if (missingColumns.length) detail += ` · Colonnes manquantes : ${missingColumns.join(', ')}`
+    cancellationFiles.push({ source, sheetCount: cancelSheets.length, sheets: sheetNames, rows, status, detail })
+  }
+  cancellationFiles.sort((a, b) => a.source.localeCompare(b.source, 'fr'))
+
   const productionFileMap = new Map<string, ParsedSheet[]>()
   for (const sheet of productionSheets) productionFileMap.set(sheet.source, [...(productionFileMap.get(sheet.source) || []), sheet])
   const productionRowsBySource = new Map<string, { rows: number; volume: number }>()
@@ -522,5 +731,10 @@ export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], alia
     }
     return { source, sheetCount: fileSheets.length, months, filenamePeriod, rows: stats.rows, volume: stats.volume, status, detail, fileHash }
   }).sort((a, b) => (a.months[0] || '9999').localeCompare(b.months[0] || '9999') || a.source.localeCompare(b.source, 'fr'))
-  return { production, controls: scopedControls, issues, files: sheets, centreProduction, productionFiles }
+  futureDates.forEach(({ source, sheet, label, count, samples }) => {
+    const sampleList = [...samples]
+    const sampleText = sampleList.join(', ') + (count > sampleList.length ? ', …' : '')
+    issues.push({ source, type: 'Date aberrante postérieure au mois en cours', detail: `${count} ${label} de la feuille « ${sheet} » portent une date dans le futur (${sampleText}). Probable erreur de saisie ou de recopie Excel : ces lignes restent comptées dans les totaux globaux, mais ne sont rattachées à aucun mois pour éviter des mois d’analyse futurs. Corrigez la date dans le fichier source.` })
+  })
+  return { production, controls: scopedControls, issues, files: sheets, centreProduction, productionFiles, cancellations, cancellationFiles }
 }

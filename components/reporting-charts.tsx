@@ -3,8 +3,10 @@
 import { useMemo } from 'react'
 import { Bar, BarChart, CartesianGrid, ComposedChart, Line, Pie, PieChart, XAxis, YAxis } from 'recharts'
 import { ChartContainer, ChartLegend, ChartLegendContent, ChartTooltip, ChartTooltipContent, type ChartConfig } from '@/components/ui/chart'
+import { CANCELLATION_SOURCE_CATEGORIES, cancellationKpis, cancellationReasonLabel } from '@/lib/cancellations'
 import { formatMonthLabel, formatMonthShort, monthKeyOfDate } from '@/lib/production-period'
-import type { Control, Production } from '@/lib/reporting-types'
+import type { PilotageMonthPoint, TeamMonthlyPoint, TeamPerformance } from '@/lib/decision-support'
+import type { Cancellation, CancellationSourceCategory, Control, Production } from '@/lib/reporting-types'
 
 const tones = ['var(--chart-1)', 'var(--chart-2)', 'var(--chart-3)', 'var(--chart-4)', 'var(--chart-5)']
 const chartPalette = ['#829987', '#c98d98', '#c8b99f', '#738da0', '#9aa6a5', '#8a7aa6', '#c08c62', '#6f9a9c', '#a6b67a', '#b57f9f', '#5f7f9c', '#9b8c7a']
@@ -233,4 +235,123 @@ export function EmployeeComplianceChart({ controls }: { controls: Control[] }) {
   const data=useMemo(()=>[...employeeCounts(controls).values()].map(item=>({...item,conformity:item.ok+item.ko?item.ok/(item.ok+item.ko)*100:0,evaluated:item.ok+item.ko})).filter(item=>item.evaluated>0).sort((a,b)=>b.conformity-a.conformity).slice(0,8),[controls])
   if(!data.length)return <EmptyChart/>
   return <ChartContainer config={{conformity:{label:'Conformité',color:tones[1]}} satisfies ChartConfig} className="chart-plot"><BarChart accessibilityLayer data={data} layout="vertical" margin={{left:12,right:14,top:4,bottom:4}}><CartesianGrid horizontal={false} strokeDasharray="3 3"/><XAxis type="number" domain={[0,100]} tickFormatter={value=>`${value}%`} tickLine={false} axisLine={false}/><YAxis dataKey="label" type="category" width={112} tickLine={false} axisLine={false} tick={{fontSize:11}}/><ChartTooltip content={<ChartTooltipContent/>}/><Bar dataKey="conformity" fill="var(--color-conformity)" radius={[0,4,4,0]}/></BarChart></ChartContainer>
+}
+
+const sourceColor: Record<CancellationSourceCategory, string> = {
+  INTERNE: chartPalette[0],
+  CS: chartPalette[3],
+  AGENCE: chartPalette[2],
+  CLIENT: chartPalette[1],
+  'Non renseignée / À vérifier': chartPalette[4],
+}
+
+const sourceKey = (source: CancellationSourceCategory) => source === 'Non renseignée / À vérifier' ? 'INCONNU' : source
+const sourceLabel = (source: CancellationSourceCategory) => source === 'CS' || source === 'Non renseignée / À vérifier' ? source : source.charAt(0) + source.slice(1).toLowerCase()
+const sourceConfig = Object.fromEntries(CANCELLATION_SOURCE_CATEGORIES.map(source => [sourceKey(source), { label: sourceLabel(source), color: sourceColor[source] }])) satisfies ChartConfig
+
+export function CancellationSourceChart({ cancellations }: { cancellations: Cancellation[] }) {
+  const { data, total, bySource } = useMemo(() => {
+    const kpis = cancellationKpis(cancellations)
+    const rows = CANCELLATION_SOURCE_CATEGORIES.map(source => {
+      const key = sourceKey(source)
+      return { key, value: kpis.bySource[source], fill: sourceColor[source] }
+    }).filter(item => item.value > 0)
+    return { data: rows, total: kpis.total, bySource: kpis.bySource }
+  }, [cancellations])
+  if (!data.length) return <EmptyChart />
+  return <>
+    <ChartContainer config={sourceConfig} className="chart-plot"><PieChart accessibilityLayer><ChartTooltip content={<ChartTooltipContent nameKey="key"/>}/><Pie data={data} dataKey="value" nameKey="key" innerRadius={54} outerRadius={82} paddingAngle={3} stroke="none"/></PieChart></ChartContainer>
+    <div className="chart-legend-grid" aria-label="Légende des sources d’annulation">
+      {CANCELLATION_SOURCE_CATEGORIES.map(source => {
+        const count = bySource[source]
+        const share = total ? Math.round((count / total) * 100) : 0
+        return <span key={source} title={`${source} : ${count}`}><i style={{ background: sourceColor[source] }}/><em>{sourceLabel(source)} · {count} ({share} %)</em></span>
+      })}
+    </div>
+  </>
+}
+
+export function CancellationTopClientsChart({ cancellations }: { cancellations: Cancellation[] }) {
+  const data = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const item of cancellations) counts.set(item.client, (counts.get(item.client) || 0) + 1)
+    const shortLabel = (value: string) => value.length > 30 ? `${value.slice(0, 29)}…` : value
+    return [...counts].map(([client, value]) => ({ client: shortLabel(client), full: client, value })).sort((a, b) => b.value - a.value || a.full.localeCompare(b.full, 'fr')).slice(0, 8)
+  }, [cancellations])
+  if (!data.length) return <EmptyChart />
+  return <ChartContainer config={{ value: { label: 'Annulations', color: chartPalette[3] } } satisfies ChartConfig} className="chart-plot"><BarChart accessibilityLayer data={data} layout="vertical" margin={{ left: 12, right: 16, top: 4, bottom: 4 }}><CartesianGrid horizontal={false} strokeDasharray="3 3"/><XAxis type="number" allowDecimals={false} tickLine={false} axisLine={false}/><YAxis dataKey="client" type="category" width={150} tickLine={false} axisLine={false} tick={{ fontSize: 11 }}/><ChartTooltip content={<ChartTooltipContent labelFormatter={(_value, payload) => (payload?.[0]?.payload as { full?: string } | undefined)?.full || ''}/>}/><Bar dataKey="value" fill="var(--color-value)" radius={[0, 4, 4, 0]} maxBarSize={26}/></BarChart></ChartContainer>
+}
+
+export function CancellationTopReasonsChart({ cancellations }: { cancellations: Cancellation[] }) {
+  const data = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const item of cancellations) {
+      const reason = cancellationReasonLabel(item)
+      counts.set(reason, (counts.get(reason) || 0) + 1)
+    }
+    const shortLabel = (value: string) => value.length > 38 ? `${value.slice(0, 37)}…` : value
+    return [...counts].map(([reason, value]) => ({ reason: shortLabel(reason), full: reason, value })).sort((a, b) => b.value - a.value || a.full.localeCompare(b.full, 'fr')).slice(0, 10)
+  }, [cancellations])
+  if (!data.length) return <EmptyChart />
+  return <ChartContainer config={{ value: { label: 'Annulations', color: chartPalette[2] } } satisfies ChartConfig} className="chart-plot"><BarChart accessibilityLayer data={data} layout="vertical" margin={{ left: 12, right: 16, top: 4, bottom: 4 }}><CartesianGrid horizontal={false} strokeDasharray="3 3"/><XAxis type="number" allowDecimals={false} tickLine={false} axisLine={false}/><YAxis dataKey="reason" type="category" width={170} tickLine={false} axisLine={false} tick={{ fontSize: 10 }}/><ChartTooltip content={<ChartTooltipContent labelFormatter={(_value, payload) => (payload?.[0]?.payload as { full?: string } | undefined)?.full || ''}/>}/><Bar dataKey="value" fill="var(--color-value)" radius={[0, 4, 4, 0]} maxBarSize={22}/></BarChart></ChartContainer>
+}
+
+const pilotageConfig = {
+  production: { label: 'Production', color: chartPalette[3] },
+  conformity: { label: 'Conformité', color: chartPalette[0] },
+} satisfies ChartConfig
+
+export function PilotageMonthlyChart({ data }: { data: PilotageMonthPoint[] }) {
+  const rows = useMemo(() => data.map(item => ({
+    label: item.partial ? `${formatMonthShort(item.month)}*` : formatMonthShort(item.month),
+    fullLabel: item.partial ? `${formatMonthLabel(item.month)} (partiel au ${item.maxDay})` : formatMonthLabel(item.month),
+    production: item.production,
+    conformity: item.conformity,
+  })), [data])
+  if (!rows.length || !rows.some(item => item.production > 0 || item.conformity !== null)) return <EmptyChart />
+  return <ChartContainer config={pilotageConfig} className="chart-plot"><ComposedChart accessibilityLayer data={rows} margin={{ left: 4, right: 4, top: 8 }}><CartesianGrid vertical={false} strokeDasharray="3 3"/><XAxis dataKey="label" tickLine={false} axisLine={false} tickMargin={8}/><YAxis yAxisId="count" tickLine={false} axisLine={false} width={46}/><YAxis yAxisId="rate" orientation="right" domain={[0, 100]} tickFormatter={value => `${value}%`} tickLine={false} axisLine={false} width={44}/><ChartTooltip content={<ChartTooltipContent labelFormatter={(_value, payload) => (payload?.[0]?.payload as { fullLabel?: string } | undefined)?.fullLabel || ''}/>}/><ChartLegend content={<ChartLegendContent/>}/><Bar yAxisId="count" dataKey="production" fill="var(--color-production)" radius={[4, 4, 0, 0]} maxBarSize={34}/><Line yAxisId="rate" type="monotone" dataKey="conformity" stroke="var(--color-conformity)" strokeWidth={2.5} dot={false} connectNulls={false}/></ComposedChart></ChartContainer>
+}
+
+const cancellationsPilotageConfig = {
+  internal: { label: 'Internes', color: chartPalette[1] },
+  external: { label: 'Autres sources', color: chartPalette[2] },
+} satisfies ChartConfig
+
+export function PilotageCancellationsChart({ data }: { data: PilotageMonthPoint[] }) {
+  const rows = useMemo(() => data.map(item => ({
+    label: item.partial ? `${formatMonthShort(item.month)}*` : formatMonthShort(item.month),
+    fullLabel: item.partial ? `${formatMonthLabel(item.month)} (partiel au ${item.maxDay})` : formatMonthLabel(item.month),
+    internal: item.internalCancellations,
+    external: Math.max(0, item.cancellations - item.internalCancellations),
+  })), [data])
+  if (!rows.length || !rows.some(item => item.internal + item.external > 0)) return <EmptyChart />
+  return <ChartContainer config={cancellationsPilotageConfig} className="chart-plot"><BarChart accessibilityLayer data={rows} margin={{ left: 4, right: 4, top: 8 }}><CartesianGrid vertical={false} strokeDasharray="3 3"/><XAxis dataKey="label" tickLine={false} axisLine={false} tickMargin={8}/><YAxis allowDecimals={false} tickLine={false} axisLine={false} width={34}/><ChartTooltip content={<ChartTooltipContent labelFormatter={(_value, payload) => (payload?.[0]?.payload as { fullLabel?: string } | undefined)?.fullLabel || ''}/>}/><ChartLegend content={<ChartLegendContent/>}/><Bar stackId="cancellations" dataKey="internal" fill="var(--color-internal)" maxBarSize={30}/><Bar stackId="cancellations" dataKey="external" fill="var(--color-external)" radius={[4, 4, 0, 0]} maxBarSize={30}/></BarChart></ChartContainer>
+}
+
+const teamTargetConfig = {
+  volume: { label: 'Production réalisée', color: chartPalette[3] },
+  target: { label: 'Objectif mensuel', color: chartPalette[2] },
+} satisfies ChartConfig
+
+export function TeamMonthlyProductionChart({ monthly, target }: { monthly: TeamMonthlyPoint[]; target: number }) {
+  const rows = useMemo(() => monthly.map(item => ({
+    label: item.partial ? `${formatMonthShort(item.month)}*` : formatMonthShort(item.month),
+    fullLabel: item.partial ? `${formatMonthLabel(item.month)} (partiel au ${item.maxDay})` : formatMonthLabel(item.month),
+    volume: item.volume,
+    target: target > 0 ? Math.round(target) : null,
+  })), [monthly, target])
+  if (!rows.length) return <EmptyChart />
+  return <ChartContainer config={teamTargetConfig} className="chart-plot"><ComposedChart accessibilityLayer data={rows} margin={{ left: 4, right: 4, top: 8 }}><CartesianGrid vertical={false} strokeDasharray="3 3"/><XAxis dataKey="label" tickLine={false} axisLine={false} tickMargin={8}/><YAxis tickLine={false} axisLine={false} width={48}/><ChartTooltip content={<ChartTooltipContent labelFormatter={(_value, payload) => (payload?.[0]?.payload as { fullLabel?: string } | undefined)?.fullLabel || ''}/>}/><ChartLegend content={<ChartLegendContent/>}/><Bar dataKey="volume" fill="var(--color-volume)" radius={[4, 4, 0, 0]} maxBarSize={34}/>{target > 0 && <Line type="monotone" dataKey="target" stroke="var(--color-target)" strokeWidth={2.5} strokeDasharray="6 4" dot={false}/>}</ComposedChart></ChartContainer>
+}
+
+export function TeamComparisonChart({ teams }: { teams: TeamPerformance[] }) {
+  const rows = useMemo(() => teams.map(team => ({ label: team.team.label, value: Number(team.targetPerCollaborator.toFixed(1)), effectif: team.size, total: team.monthlyTarget })), [teams])
+  if (!rows.some(item => item.value > 0)) return <EmptyChart />
+  return <ChartContainer config={{ value: { label: 'Moyenne mensuelle / collaborateur', color: chartPalette[3] } } satisfies ChartConfig} className="chart-plot"><BarChart accessibilityLayer data={rows} margin={{ left: 4, right: 4, top: 8 }}><CartesianGrid vertical={false} strokeDasharray="3 3"/><XAxis dataKey="label" tickLine={false} axisLine={false} tickMargin={8}/><YAxis tickLine={false} axisLine={false} width={48}/><ChartTooltip content={<ChartTooltipContent/>}/><Bar dataKey="value" fill="var(--color-value)" radius={[4, 4, 0, 0]} maxBarSize={54}/></BarChart></ChartContainer>
+}
+
+export function TeamConformityChart({ teams }: { teams: TeamPerformance[] }) {
+  const rows = useMemo(() => teams.filter(team => team.conformity !== null).map(team => ({ label: team.team.label, conformity: Number((team.conformity || 0).toFixed(1)), evaluated: team.ok + team.ko })), [teams])
+  if (!rows.length) return <EmptyChart />
+  return <ChartContainer config={{ conformity: { label: 'Taux de conformité', color: chartPalette[0] } } satisfies ChartConfig} className="chart-plot"><BarChart accessibilityLayer data={rows} margin={{ left: 4, right: 4, top: 8 }}><CartesianGrid vertical={false} strokeDasharray="3 3"/><XAxis dataKey="label" tickLine={false} axisLine={false} tickMargin={8}/><YAxis domain={[0, 100]} tickFormatter={value => `${value}%`} tickLine={false} axisLine={false} width={44}/><ChartTooltip content={<ChartTooltipContent/>}/><Bar dataKey="conformity" fill="var(--color-conformity)" radius={[4, 4, 0, 0]} maxBarSize={54}/></BarChart></ChartContainer>
 }

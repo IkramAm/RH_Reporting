@@ -1,26 +1,17 @@
 <svg width="180" height="180" viewBox="0 0 180 180" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <style>
-    @media (prefers-color-scheme: light) {
-      .background { fill: black; }
-      .foreground { fill: white; }
-    }
-    @media (prefers-color-scheme: dark) {
-      .background { fill: white; }
-      .foreground { fill: black; }
-    }
-  </style>
-  <g clip-path="url(#clip0_7960_43945)">
-    <rect class="background" width="180" height="180" rx="37" />
-    <g style="transform: scale(95%); transform-origin: center">
-      <path class="foreground"
-        d="M101.141 53H136.632C151.023 53 162.689 64.6662 162.689 79.0573V112.904H148.112V79.0573C148.112 78.7105 148.098 78.3662 148.072 78.0251L112.581 112.898C112.701 112.902 112.821 112.904 112.941 112.904H148.112V126.672H112.941C98.5504 126.672 86.5638 114.891 86.5638 100.5V66.7434H101.141V100.5C101.141 101.15 101.191 101.792 101.289 102.422L137.56 66.7816C137.255 66.7563 136.945 66.7434 136.632 66.7434H101.141V53Z" />
-      <path class="foreground"
-        d="M65.2926 124.136L14 66.7372H34.6355L64.7495 100.436V66.7372H80.1365V118.47C80.1365 126.278 70.4953 129.958 65.2926 124.136Z" />
-    </g>
-  </g>
   <defs>
-    <clipPath id="clip0_7960_43945">
-      <rect width="180" height="180" fill="white" />
-    </clipPath>
+    <linearGradient id="cap-bg" x1="22" y1="12" x2="158" y2="172" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#304e62"/>
+      <stop offset="1" stop-color="#1c303e"/>
+    </linearGradient>
+    <linearGradient id="cap-shield" x1="90" y1="30" x2="90" y2="150" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#aac3b3"/>
+      <stop offset="1" stop-color="#7d9986"/>
+    </linearGradient>
   </defs>
+  <rect width="180" height="180" rx="40" fill="url(#cap-bg)"/>
+  <rect x="6" y="6" width="168" height="168" rx="35" stroke="#ffffff" stroke-opacity=".09" stroke-width="2"/>
+  <path d="M90 29c17 9 35 13 50 14v38c0 31-19 54-50 69-31-15-50-38-50-69V43c15-1 33-5 50-14Z" fill="url(#cap-shield)"/>
+  <path d="M90 29c17 9 35 13 50 14v38c0 31-19 54-50 69V29Z" fill="#ffffff" fill-opacity=".09"/>
+  <path d="m65 90 17 18 34-37" stroke="#ffffff" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

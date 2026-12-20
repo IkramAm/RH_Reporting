@@ -1,8 +1,19 @@
 import ExcelJS from 'exceljs'
+import { CANCELLATION_SOURCE_CATEGORIES, cancellationKpis, cancellationPeriod, cancellationReasonLabel, type CancellationEvolution } from './cancellations'
 import { formatMonthLabel, monthKeyOfDate } from './production-period'
-import type { Control, Issue, Production } from './reporting-types'
+import type { Cancellation, CancellationFileInfo, CancellationSourceCategory, Control, Issue, Production } from './reporting-types'
 
-export type ExportData = { production: Production[]; controls: Control[]; issues: Issue[]; periodLabel: string; centreVolume: number; centreProduction?: Production[] }
+export type ExportData = {
+  production: Production[]
+  controls: Control[]
+  issues: Issue[]
+  periodLabel: string
+  centreVolume: number
+  centreProduction?: Production[]
+  cancellations?: Cancellation[]
+  cancellationFiles?: CancellationFileInfo[]
+  cancellationEvolution?: CancellationEvolution | null
+}
 const key = (...values: string[]) => JSON.stringify(values)
 const productionMonth = (item: Production) => item.monthKey || monthKeyOfDate(item.date)
 
@@ -164,6 +175,215 @@ export async function generateReporting(data: ExportData): Promise<ArrayBuffer> 
     else if (typeof cell.value === 'number') cell.numFmt = '#,##0'
   })
   for (const name of ['Détail contrôles', 'Production']) workbook.getWorksheet(name)?.eachRow((row, rowNumber) => { if (rowNumber > 2 && row.getCell(1).value instanceof Date) row.getCell(1).numFmt = 'dd/mm/yyyy' })
+
+  const cancellations = data.cancellations || []
+  const cancelKpis = cancellationKpis(cancellations)
+  const emptySourceCounts = (): Record<CancellationSourceCategory, number> => Object.fromEntries(CANCELLATION_SOURCE_CATEGORIES.map(source => [source, 0])) as Record<CancellationSourceCategory, number>
+  const increment = (map: Map<string, number>, name: string) => map.set(name, (map.get(name) || 0) + 1)
+  const topMapEntry = (map: Map<string, number>) => [...map].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'fr'))[0]
+  const topMapLabel = (map: Map<string, number>) => {
+    const top = topMapEntry(map)
+    return top ? `${top[0]} (${top[1]})` : '—'
+  }
+  const formatMapBreakdown = (map: Map<string, number>) => [...map]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'fr'))
+    .map(([name, count]) => `${name} (${count})`)
+    .join(' · ') || '—'
+
+  const clientGroups = new Map<string, { total: number; bySource: Record<CancellationSourceCategory, number>; reasons: Map<string, number>; replaced: number }>()
+  const employeeGroups = new Map<string, { name: string; id: string; total: number; bySource: Record<CancellationSourceCategory, number>; clients: Map<string, number>; reasons: Map<string, number> }>()
+  const motifGroups = new Map<string, { count: number; bySource: Record<CancellationSourceCategory, number>; clients: Map<string, number>; collaborators: Map<string, number> }>()
+  for (const item of cancellations) {
+    const clientGroup = clientGroups.get(item.client) || { total: 0, bySource: emptySourceCounts(), reasons: new Map<string, number>(), replaced: 0 }
+    clientGroup.total++
+    clientGroup.bySource[item.source]++
+    if (item.hasReplacement) clientGroup.replaced++
+    increment(clientGroup.reasons, cancellationReasonLabel(item))
+    clientGroups.set(item.client, clientGroup)
+
+    const employeeKey = `${item.employeeId}\u0000${item.employee}`
+    const employeeGroup = employeeGroups.get(employeeKey) || { name: item.employee, id: item.employeeId, total: 0, bySource: emptySourceCounts(), clients: new Map<string, number>(), reasons: new Map<string, number>() }
+    employeeGroup.total++
+    employeeGroup.bySource[item.source]++
+    increment(employeeGroup.clients, item.client)
+    increment(employeeGroup.reasons, cancellationReasonLabel(item))
+    employeeGroups.set(employeeKey, employeeGroup)
+
+    const reasonLabel = cancellationReasonLabel(item)
+    const motifGroup = motifGroups.get(reasonLabel) || { count: 0, bySource: emptySourceCounts(), clients: new Map<string, number>(), collaborators: new Map<string, number>() }
+    motifGroup.count++
+    motifGroup.bySource[item.source]++
+    increment(motifGroup.clients, item.client)
+    increment(motifGroup.collaborators, item.employee)
+    motifGroups.set(reasonLabel, motifGroup)
+  }
+
+  const cancelSheet = workbook.addWorksheet('Synthèse Annulations')
+  const cancelMaxColumns = 10
+  const addCancelTitle = (sheet: ExcelJS.Worksheet, title: string) => {
+    sheet.addRow([title])
+    sheet.mergeCells(1, 1, 1, cancelMaxColumns)
+    sheet.getRow(1).height = 28
+    sheet.getRow(1).font = { bold: true, size: 15, color: { argb: 'FFFFFFFF' } }
+    sheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: `FF${navy}` } }
+    sheet.views = [{ state: 'frozen', ySplit: 1 }]
+  }
+  addCancelTitle(cancelSheet, 'Synthèse des annulations — Pôle 1')
+  const addCancelSection = (
+    title: string,
+    headers: string[],
+    rows: (string | number)[][],
+    options: { percentColumns?: number[]; integerColumns?: number[]; totalRow?: boolean } = {},
+  ) => {
+    if (cancelSheet.rowCount > 1) cancelSheet.addRow([])
+    const sectionRow = cancelSheet.addRow([title])
+    cancelSheet.mergeCells(sectionRow.number, 1, sectionRow.number, Math.max(cancelMaxColumns, headers.length))
+    sectionRow.height = 22
+    sectionRow.font = { bold: true, size: 12, color: { argb: `FF${navy}` } }
+    sectionRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFDCE6E3' } }
+    const headerRow = cancelSheet.addRow(headers)
+    headerRow.height = 22
+    headerRow.font = { bold: true, color: { argb: 'FFFFFFFF' } }
+    headerRow.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2E4A5F' } }
+    headerRow.eachCell(cell => { cell.border = thinBorder; cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true } })
+    rows.forEach((row, index) => {
+      const added = cancelSheet.addRow(row)
+      added.eachCell(cell => { cell.border = thinBorder; cell.alignment = { vertical: 'top', wrapText: true } })
+      if (options.totalRow && index === rows.length - 1) added.font = { bold: true }
+      else if (index % 2 === 1) added.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: `FF${sand}` } }
+      options.percentColumns?.forEach(column => { const cell = added.getCell(column); if (typeof cell.value === 'number') cell.numFmt = '0.0%' })
+      options.integerColumns?.forEach(column => { const cell = added.getCell(column); if (typeof cell.value === 'number') cell.numFmt = '#,##0' })
+    })
+    return { headerRowNumber: headerRow.number, endRowNumber: headerRow.number + rows.length }
+  }
+
+  const evolution = data.cancellationEvolution
+  let evolutionText = 'Non disponible'
+  if (evolution) {
+    if (!evolution.hasComparable) evolutionText = 'Non disponible (aucune période précédente comparable)'
+    else if (evolution.deltaPct === null) evolutionText = `Nouveau (${evolution.current} vs ${evolution.previous} sur la période précédente)`
+    else {
+      const pct = evolution.deltaPct.toLocaleString('fr-FR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+      evolutionText = `${evolution.deltaPct > 0 ? '+' : ''}${pct} % (${evolution.current} vs ${evolution.previous} sur la période précédente)`
+    }
+  }
+  const kpiRows: (string | number)[][] = [
+    ['Nombre total d’annulations', cancelKpis.total],
+    ['Collaborateurs concernés', cancelKpis.employees],
+    ['Clients concernés', cancelKpis.clients],
+    ['Contrats annulés avec nouveau contrat', cancelKpis.withReplacement],
+    ['Contrats annulés sans nouveau contrat', cancelKpis.withoutReplacement],
+    ['Évolution par rapport à la période précédente comparable', evolutionText],
+  ]
+  if (data.cancellationFiles) {
+    kpiRows.push(['Fichiers RETOUR avec feuille Annulation', data.cancellationFiles.filter(file => file.sheetCount > 0).length])
+    kpiRows.push(['Fichiers RETOUR sans feuille Annulation (non bloquant)', data.cancellationFiles.filter(file => file.status === 'Aucune feuille Annulation').length])
+  }
+  addCancelSection('KPI principaux', ['Indicateur', 'Valeur'], kpiRows, { integerColumns: [2] })
+
+  addCancelSection(
+    'Analyse par source',
+    ['Source', 'Nombre d’annulations', 'Pourcentage du total'],
+    [
+      ...CANCELLATION_SOURCE_CATEGORIES.map(source => [source, cancelKpis.bySource[source], cancelKpis.total ? cancelKpis.bySource[source] / cancelKpis.total : 0] as (string | number)[]),
+      ['Total', cancelKpis.total, cancelKpis.total ? 1 : 0],
+    ],
+    { percentColumns: [3], integerColumns: [2], totalRow: true },
+  )
+
+  const clientCancelRows = [...clientGroups].sort((a, b) => b[1].total - a[1].total || a[0].localeCompare(b[0], 'fr')).map(([client, group]) => [
+    client,
+    group.total,
+    group.bySource.INTERNE,
+    group.bySource.CS,
+    group.bySource.AGENCE,
+    group.bySource.CLIENT,
+    group.bySource['Non renseignée / À vérifier'],
+    topMapLabel(group.reasons),
+    group.replaced,
+  ] as (string | number)[])
+  const clientSection = addCancelSection(
+    'Analyse par client',
+    ['Client', 'Total annulations', 'Interne', 'CS', 'Agence', 'Client', 'Non renseignée / À vérifier', 'Motif le plus fréquent', 'Contrats remplacés'],
+    clientCancelRows,
+    { integerColumns: [2, 3, 4, 5, 6, 7, 9] },
+  )
+  cancelSheet.autoFilter = { from: { row: clientSection.headerRowNumber, column: 1 }, to: { row: Math.max(clientSection.endRowNumber, clientSection.headerRowNumber), column: 9 } }
+
+  addCancelSection(
+    'Analyse par collaborateur',
+    ['Matricule', 'Collaborateur', 'Total annulations', 'Interne', 'CS', 'Agence', 'Client', 'Non renseignée / À vérifier', 'Client le plus concerné', 'Motif le plus fréquent'],
+    [...employeeGroups.values()].sort((a, b) => b.total - a.total || a.name.localeCompare(b.name, 'fr') || a.id.localeCompare(b.id)).map(group => [
+      group.id,
+      group.name,
+      group.total,
+      group.bySource.INTERNE,
+      group.bySource.CS,
+      group.bySource.AGENCE,
+      group.bySource.CLIENT,
+      group.bySource['Non renseignée / À vérifier'],
+      topMapLabel(group.clients),
+      topMapLabel(group.reasons),
+    ] as (string | number)[]),
+    { integerColumns: [3, 4, 5, 6, 7, 8] },
+  )
+
+  addCancelSection(
+    'Analyse des motifs d’annulation',
+    ['Motif', 'Occurrences', 'Répartition par source', 'Répartition par client', 'Répartition par collaborateur'],
+    [...motifGroups].sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0], 'fr')).map(([motif, group]) => [
+      motif,
+      group.count,
+      CANCELLATION_SOURCE_CATEGORIES.filter(source => group.bySource[source] > 0).map(source => `${source}: ${group.bySource[source]}`).join(' · ') || '—',
+      formatMapBreakdown(group.clients),
+      formatMapBreakdown(group.collaborators),
+    ] as (string | number)[]),
+    { integerColumns: [2] },
+  )
+  cancelSheet.columns = [34, 26, 22, 16, 16, 16, 24, 42, 26, 34].map(width => ({ width }))
+
+  const cancellationDetailHeaders = ['Date', 'Mois', 'Client', 'Collaborateur', 'Matricule', 'Source', 'Source d’origine', 'Motif d’annulation', 'Action corrective', 'N° Contrat annulé', 'N° Nouveau Contrat', 'Contrat remplacé', 'Fichier', 'Feuille', 'Ligne']
+  const cancellationDetailSheet = addSheet('Détail Annulations', 'Détail des annulations filtrées', [
+    cancellationDetailHeaders,
+    ...cancellations.map(item => {
+      const month = cancellationPeriod(item)
+      return [
+        item.date,
+        month ? formatMonthLabel(month) : '—',
+        item.client,
+        item.employee,
+        item.employeeId,
+        item.source,
+        item.rawSource || '—',
+        item.reason || '—',
+        item.correctiveAction || '—',
+        item.cancelledContract || '—',
+        item.newContract || '—',
+        item.hasReplacement ? 'Oui' : 'Non',
+        item.file,
+        item.sheet,
+        item.row || '',
+      ]
+    }),
+  ])
+  const detailHeader = cancellationDetailSheet.getRow(2)
+  detailHeader.height = 24
+  detailHeader.font = { bold: true, color: { argb: 'FFFFFFFF' } }
+  detailHeader.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2E4A5F' } }
+  detailHeader.eachCell(cell => { cell.border = thinBorder; cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true } })
+  const detailWidths = [13, 18, 30, 28, 14, 24, 24, 42, 42, 20, 20, 14, 40, 18, 8]
+  detailWidths.forEach((width, index) => { cancellationDetailSheet.getColumn(index + 1).width = width })
+  cancellationDetailSheet.eachRow((row, rowNumber) => {
+    if (rowNumber <= 2) return
+    row.eachCell(cell => {
+      cell.border = thinBorder
+      cell.alignment = { vertical: 'top', wrapText: [8, 9, 13].includes(Number(cell.col)) }
+    })
+    const dateCell = row.getCell(1)
+    if (dateCell.value instanceof Date) dateCell.numFmt = 'dd/mm/yyyy'
+    if (typeof row.getCell(15).value === 'number') row.getCell(15).numFmt = '0'
+  })
+
   const buffer = await workbook.xlsx.writeBuffer()
   const bytes = buffer as unknown as { buffer: ArrayBuffer; byteOffset: number; byteLength: number }
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)

@@ -45,7 +45,56 @@ function classify(headers: string[]) {
   return productionScore >= 2 && productionScore >= controlScore ? 'production' as const : controlScore >= 2 ? 'control' as const : 'unknown' as const
 }
 
-function mapHeaders(headers: string[], kind: 'production' | 'control') {
+type ParseKind = 'production' | 'control' | 'cancellation'
+
+const cancellationFields = {
+  date: ['date', 'date annulation', 'date d annulation', 'date de l annulation', 'date de annulation', 'date contrat', 'date contrat annule'],
+  employee: ['collaborateur', 'nom du collaborateur', 'nom collaborateur', 'nom et prenom', 'nom prenom', 'nom complet', 'salarie', 'salarié', 'gestionnaire', 'traite par', 'traité par'],
+  employeeId: ['matricule', 'matricule du collaborateur', 'matricule collaborateur', 'id collaborateur', 'identifiant collaborateur'],
+  firstName: ['prenom', 'prénom', 'prenom du collaborateur', 'prénom du collaborateur', 'prenom collaborateur'],
+  lastName: ['nom', 'nom du collaborateur', 'nom collaborateur', 'nom de famille'],
+  cs: ['code cs', 'cs', 'centre de service', 'centre de gestion', 'pole', 'pôle', 'service'],
+  client: ['client', 'raison sociale', 'nom du client', 'entreprise', 'enseigne', 'societe', 'société'],
+  year: ['annee', 'année'],
+  month: ['mois'],
+  source: ['source', 'source annulation', 'source d annulation', 'source de l annulation', 'origine', 'provenance'],
+  cancellationReason: ['motif d annulation', 'motif annulation', 'motif de l annulation', 'motif de annulation', 'motif', 'raison annulation', 'cause annulation', 'raison'],
+  correctiveAction: ['action corrective', 'actions correctives', 'action corrective annulation', 'action mise en place', 'action menee', 'action réalisée', 'action realisee', 'mesure corrective', 'action'],
+  cancelledContract: ['n contrat annule', 'n° contrat annulé', 'numero contrat annule', 'numéro contrat annulé', 'numero du contrat annule', 'numéro du contrat annulé', 'no contrat annule', 'contrat annule', 'contrat annulé', 'n de contrat annule', 'reference contrat annule', 'référence contrat annulé'],
+  newContract: ['n nouveau contrat', 'n° nouveau contrat', 'numero nouveau contrat', 'numéro nouveau contrat', 'numero du nouveau contrat', 'numéro du nouveau contrat', 'no nouveau contrat', 'nouveau contrat', 'n de nouveau contrat', 'contrat remplacant', 'contrat remplaçant', 'contrat de remplacement', 'contrat nouveau'],
+} as const
+
+const CANCELLATION_REQUIRED_FIELDS = ['date', 'employee', 'source', 'cancellationReason', 'correctiveAction', 'cancelledContract', 'newContract'] as const
+
+const CANCELLATION_MISSING_LABELS: Record<string, string> = {
+  date: 'Date',
+  employee: 'Collaborateur',
+  source: 'Source',
+  cancellationReason: 'Motif d’annulation',
+  correctiveAction: 'Action corrective',
+  cancelledContract: 'N° Contrat annulé',
+  newContract: 'N° Nouveau Contrat',
+}
+
+function mapCancellationHeaders(headers: string[]) {
+  const mapping: Record<string, string> = {}
+  for (const [field, aliases] of Object.entries(cancellationFields)) {
+    const index = findHeader(headers, aliases)
+    if (index >= 0) mapping[field] = headers[index]
+  }
+  const preferredClient = ['raison sociale', 'nom du client', 'client']
+    .map(alias => headers.findIndex(header => normalize(header) === normalize(alias)))
+    .find(index => index >= 0)
+  if (preferredClient !== undefined && preferredClient >= 0) mapping.client = headers[preferredClient]
+  const preferredCs = ['cs', 'centre de gestion', 'centre de service', 'code cs', 'pôle', 'pole', 'service']
+    .map(alias => headers.findIndex(header => normalize(header) === normalize(alias)))
+    .find(index => index >= 0)
+  if (preferredCs !== undefined && preferredCs >= 0) mapping.cs = headers[preferredCs]
+  return mapping
+}
+
+function mapHeaders(headers: string[], kind: ParseKind) {
+  if (kind === 'cancellation') return mapCancellationHeaders(headers)
   const mapping: Record<string, string> = {}
   const combinedReference = headers.find(header => normalize(header).includes(' ou ') && normalize(header).includes('contrat') && normalize(header).includes('interimaire'))
   for (const [field, aliases] of Object.entries(fields)) {
@@ -84,7 +133,7 @@ function roleFromSheetName(sheet: string): SheetRole | null {
 
 function ignoredNote(sheet: string, role: SheetRole): string {
   const name = normalize(sheet)
-  if (role === 'cancellation') return 'Feuille des annulations détectée : elle sera exploitée dans une prochaine version du reporting.'
+  if (role === 'cancellation') return 'Feuille des annulations détectée : elle est analysée dans la section « Suivi des annulations ».'
   if (name === 'cs' || name.startsWith('cs ')) return 'Feuille de production non retenue : seules les feuilles « CS x Coll. x Jour » et « CS x Coll. x Clients x Jour » sont utilisées.'
   if (name.includes('attente')) return 'Feuille « contrats en attente » non utilisée dans les calculs de conformité.'
   if (['consigne', 'notice', 'aide', 'lisez', 'accueil', 'sommaire', 'param', 'modele'].some(key => name.includes(key))) return 'Feuille d’informations ou de paramétrage : ignorée.'
@@ -102,7 +151,7 @@ const monthNumber = (value: unknown) => {
   return index < 0 ? 0 : index + 1
 }
 
-function findHeaderRow(rows: unknown[][], kind: 'production' | 'control') {
+function findHeaderRow(rows: unknown[][], kind: ParseKind) {
   let bestRow = -1, bestScore = 0
   for (let index = 0; index < Math.min(rows.length, 35); index++) {
     const headers = (rows[index] ?? []).map(text)
@@ -114,7 +163,7 @@ function findHeaderRow(rows: unknown[][], kind: 'production' | 'control') {
 }
 
 function inspectRows(rows: unknown[][], source: string, sheet: string, mode: ParseMode): ParsedSheet {
-  let bestRow = -1, bestHeaders: string[] = [], bestKind: 'production' | 'control' | 'unknown' = 'unknown'
+  let bestRow = -1, bestHeaders: string[] = [], bestKind: ParseKind | 'unknown' = 'unknown'
   if (mode === 'detect' || mode === 'detect-control') {
     let bestScore = 0
     for (let index = 0; index < Math.min(rows.length, 35); index++) {
@@ -126,20 +175,21 @@ function inspectRows(rows: unknown[][], source: string, sheet: string, mode: Par
       if (score > bestScore) { bestRow = index; bestScore = score; bestHeaders = headers; bestKind = kind }
     }
   } else {
-    bestKind = mode === 'control' ? 'control' : 'production'
+    bestKind = mode === 'control' ? 'control' : mode === 'cancellation' ? 'cancellation' : 'production'
     bestRow = findHeaderRow(rows, bestKind)
     if (bestRow >= 0) bestHeaders = (rows[bestRow] ?? []).map(text)
   }
   if (bestRow < 0 || bestKind === 'unknown') {
+    if (mode === 'cancellation') return emptySheet(source, sheet, 'cancellation', 'Feuille d’annulations sans ligne d’en-têtes exploitable.', ['En-tête d’annulations introuvable'])
     return mode === 'detect-control' ? emptySheet(source, sheet, 'ignored', 'Feuille sans structure de retour exploitable : ignorée.') : emptySheet(source, sheet, 'unknown', '', ['Structure non reconnue'])
   }
 
   const kind = bestKind
   const mapping = mapHeaders(bestHeaders, kind)
-  const dayColumns = bestHeaders.flatMap(header => {
+  const dayColumns = kind === 'production' ? bestHeaders.flatMap(header => {
     const day = Number(normalize(header))
     return /^\d{1,2}$/.test(normalize(header)) && day >= 1 && day <= 31 ? [{ header, day }] : []
-  })
+  }) : []
   const dailyPivot = kind === 'production' && Boolean(mapping.year && mapping.month && mapping.employeeId && mapping.cs && dayColumns.length)
   if (dailyPivot) {
     mapping.pivot = 'daily'
@@ -152,10 +202,27 @@ function inspectRows(rows: unknown[][], source: string, sheet: string, mode: Par
   }
   const required = kind === 'production'
     ? dailyPivot ? ['cs', 'employeeId'] : ['client', 'cs', 'employeeId']
-    : kind === 'control' ? ['status'] : []
+    : kind === 'control' ? ['status']
+      : [...CANCELLATION_REQUIRED_FIELDS]
   const missing = required.filter(key => !mapping[key])
   if (kind === 'control' && !mapping.contract && !mapping.interim) missing.push('n° de contrat ou n° intérimaire')
+  if (kind === 'cancellation') missing.splice(0, missing.length, ...missing.map(key => CANCELLATION_MISSING_LABELS[key] || key))
+  return finishRows(rows, source, sheet, bestRow, bestHeaders, kind, mapping, dailyPivot, dayColumns, missing, mode)
+}
 
+function finishRows(
+  rows: unknown[][],
+  source: string,
+  sheet: string,
+  bestRow: number,
+  bestHeaders: string[],
+  kind: ParseKind,
+  mapping: Record<string, string>,
+  dailyPivot: boolean,
+  dayColumns: { header: string; day: number }[],
+  missing: string[],
+  mode: ParseMode,
+): ParsedSheet {
   if (mode === 'detect-control' && (missing.includes('status') || missing.includes('n° de contrat ou n° intérimaire'))) {
     return emptySheet(source, sheet, 'ignored', 'Feuille sans structure de retour exploitable : ignorée.')
   }
@@ -303,7 +370,6 @@ export async function inspectFiles(files: FileList | File[], onProgress?: (value
       const workbookSheets: ParsedSheet[] = []
       for (const { sheetName, role } of roles) {
         if (namedWorkbook && role === 'ignored') { workbookSheets.push(emptySheet(source, sheetName, 'ignored', ignoredNote(sheetName, 'ignored'))); continue }
-        if (namedWorkbook && role === 'cancellation') { workbookSheets.push(emptySheet(source, sheetName, 'cancellation', ignoredNote(sheetName, 'cancellation'))); continue }
         const rows = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[sheetName], { header: 1, defval: '', raw: false })
         if (namedWorkbook && role) { workbookSheets.push(inspectRows(rows, source, sheetName, role)); continue }
         workbookSheets.push(inspectRows(rows, source, sheetName, namedWorkbook ? 'detect-control' : 'detect'))

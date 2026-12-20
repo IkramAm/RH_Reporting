@@ -1,0 +1,492 @@
+import { clientFromFilename, createClientResolver, manualClientAliases, normalizeClientName, similarToken } from './client-name'
+import { formatMonthLabel, monthKeyOfDate, parsePeriodKey, periodFromFilename, recordPeriod, sheetMonths, toMonthKey } from './production-period'
+import type { Analysis, Control, Employee, Issue, ParsedSheet, Production, ProductionFileInfo, Status } from './reporting-types'
+
+const CS_TARGET = normalizeTarget('CENTRE DE GESTION CONTRATS')
+function normalizeTarget(value: string) { return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() }
+const normalize = (value: unknown) => String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+const tokensOf = (value: unknown) => normalize(value).split(' ').filter(Boolean)
+const text = (value: unknown) => value instanceof Date ? value.toLocaleDateString('fr-FR') : String(value ?? '').trim()
+const numberValue = (value: unknown) => {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0
+  let raw = String(value ?? '').replace(/[\s\u00a0€$]/g, '')
+  if (/^[-+]?\d{1,3}(?:\.\d{3})+(?:,\d+)?$/.test(raw)) raw = raw.replace(/\./g, '').replace(',', '.')
+  else if (/^[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(raw)) raw = raw.replace(/,/g, '')
+  else raw = raw.replace(',', '.')
+  const n = Number(raw.replace(/[^\d.-]/g, ''))
+  return Number.isFinite(n) ? n : 0
+}
+const get = (row: Record<string, unknown>, mapping: Record<string, string>, key: string) => mapping[key] ? row[mapping[key]] : undefined
+const makeDate = (year: number, month: number, day: number): Date | null => {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return null
+  if (year < 1990 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return null
+  const date = new Date(year, month - 1, day)
+  return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day ? date : null
+}
+const excelSerialDate = (serial: number) => {
+  const utc = new Date(Date.UTC(1899, 11, 30) + Math.round(serial * 86400000))
+  return makeDate(utc.getUTCFullYear(), utc.getUTCMonth() + 1, utc.getUTCDate())
+}
+const dateValue = (value: unknown): Date | null => {
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return null
+    const utcMidnight = value.getUTCHours() === 0 && value.getUTCMinutes() === 0 && value.getUTCSeconds() === 0
+    return utcMidnight ? makeDate(value.getUTCFullYear(), value.getUTCMonth() + 1, value.getUTCDate()) : makeDate(value.getFullYear(), value.getMonth() + 1, value.getDate())
+  }
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? excelSerialDate(value) : null
+  const raw = String(value ?? '').trim()
+  if (!raw) return null
+  if (/^\d{5}(?:\.\d+)?$/.test(raw)) return excelSerialDate(Number(raw))
+  const french = raw.match(/^(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{2,4})$/)
+  if (french) {
+    const first = Number(french[1]), second = Number(french[2])
+    const year = french[3].length === 2 ? 2000 + Number(french[3]) : Number(french[3])
+    return second > 12 && first <= 12 ? makeDate(year, first, second) : makeDate(year, second, first)
+  }
+  // Format dégradé sans second séparateur, ex. « 30/072026 » → 30/07/2026.
+  const concatenated = raw.match(/^(\d{1,2})[/.\-](\d{1,2})((?:19|20)\d{2})$/)
+  if (concatenated) {
+    const first = Number(concatenated[1]), second = Number(concatenated[2]), year = Number(concatenated[3])
+    return second <= 12 ? makeDate(year, second, first) : makeDate(year, first, second)
+  }
+  const iso = raw.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/)
+  if (iso) return makeDate(Number(iso[1]), Number(iso[2]), Number(iso[3]))
+  const parsed = new Date(raw)
+  if (Number.isNaN(parsed.getTime())) return null
+  return makeDate(parsed.getFullYear(), parsed.getMonth() + 1, parsed.getDate())
+}
+const isTotalRow = (row: Record<string, unknown>) => Object.values(row).some(value => /^(total|sous[\s.-]*total|subtotal)(?:\b|[\s:._-])/i.test(text(value)))
+const employeeName = (record: Record<string, unknown>, mapping: Record<string, string>) => {
+  const full = text(get(record, mapping, 'employee'))
+  const first = text(get(record, mapping, 'firstName'))
+  const last = text(get(record, mapping, 'lastName'))
+  return full || [first, last].filter(Boolean).join(' ')
+}
+const toStatus = (value: unknown): Status => {
+  const normalized = normalize(value)
+  if (['ok', 'conforme', 'conformite', 'valide', 'valid', 'oui', '1'].includes(normalized) || normalized.startsWith('ok ')) return 'OK'
+  if (['ko', 'non conforme', 'nonconforme', 'non conformite', 'refuse', 'refus', 'non', '0'].includes(normalized) || normalized.startsWith('ko ') || normalized.startsWith('non conforme ')) return 'KO'
+  return 'À statuer'
+}
+const dateKey = (date: Date | null) => date ? `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}` : 'sans-date'
+const periodFields = (record: Record<string, unknown>, mapping: Record<string, string>, date: Date | null) => {
+  const key = recordPeriod(record, mapping) || monthKeyOfDate(date)
+  const period = parsePeriodKey(key)
+  if (period) return { year: period.year, month: period.month, monthKey: period.key }
+  return { year: date ? date.getFullYear() : null, month: date ? date.getMonth() + 1 : null, monthKey: date ? toMonthKey(date.getFullYear(), date.getMonth() + 1) : '' }
+}
+
+export function buildAnalysis(sheets: ParsedSheet[], employees: Employee[], aliases: Record<string, string> = {}): Analysis {
+  const issues: Issue[] = [], production: Production[] = [], controls: Control[] = [], centreProduction: Production[] = []
+  const configured = employees.filter(employee => employee.id.trim())
+  const idCounts = new Map<string, number>()
+  configured.forEach(employee => idCounts.set(normalize(employee.id), (idCounts.get(normalize(employee.id)) || 0) + 1))
+  idCounts.forEach((count, id) => { if (count > 1) issues.push({ source: 'Paramètres de session', type: 'Matricule configuré en double', detail: `Le matricule « ${id} » apparaît plusieurs fois. Aucune de ses lignes ne sera rapprochée.` }) })
+  const uniqueEmployees = configured.filter(employee => idCounts.get(normalize(employee.id)) === 1)
+  const employeeById = new Map(uniqueEmployees.map(employee => [normalize(employee.id), employee]))
+  const nameMatches = new Map<string, Employee[]>()
+  for (const employee of uniqueEmployees) {
+    for (const variant of [employee.name, employee.firstName && `${employee.name} ${employee.firstName}`, employee.firstName && `${employee.firstName} ${employee.name}`].filter(Boolean) as string[]) {
+      const key = normalize(variant)
+      if (!key) continue
+      const matches = nameMatches.get(key) || []
+      if (!matches.some(match => match.id === employee.id)) matches.push(employee)
+      nameMatches.set(key, matches)
+    }
+  }
+  const employeeByName = new Map<string, Employee>()
+  nameMatches.forEach((matches, key) => { if (matches.length === 1) employeeByName.set(key, matches[0]) })
+  const employeeTokens = uniqueEmployees.map(employee => ({ employee, tokens: [...tokensOf(employee.name), ...tokensOf(employee.firstName || '')] })).filter(item => item.tokens.length)
+
+  const findEmployee = (id: string, name: string): { employee?: Employee; unknownReason?: 'ambiguous' | 'not-found' | 'empty' } => {
+    const idKey = normalize(id)
+    if (idKey) { const match = employeeById.get(idKey); if (match) return { employee: match } }
+    const nameKey = normalize(name)
+    if (nameKey) {
+      const exact = employeeByName.get(nameKey)
+      if (exact) return { employee: exact }
+      const candidateTokens = nameKey.split(' ').filter(Boolean)
+      if (candidateTokens.length) {
+        const matches = employeeTokens.filter(item => candidateTokens.every(token => item.tokens.some(other => token === other || similarToken(token, other)))).map(item => item.employee)
+        if (matches.length === 1) return { employee: matches[0] }
+        if (matches.length > 1) return { unknownReason: 'ambiguous' }
+      }
+    }
+    return { unknownReason: idKey || nameKey ? 'not-found' : 'empty' }
+  }
+
+  const mergedAliases = { ...manualClientAliases, ...Object.fromEntries(Object.entries(aliases).filter(([, canonical]) => String(canonical ?? '').trim())) }
+  const aliasLookup = new Map(Object.entries(mergedAliases).map(([alias, canonical]) => [normalizeClientName(alias), String(canonical).trim()] as const).filter(([key]) => key))
+  const employeeNoise = employees.flatMap(employee => [employee.name, employee.firstName || ''].filter(Boolean))
+  const productionSheets = sheets.filter(sheet => sheet.kind === 'production')
+  const clientSheets = productionSheets.filter(sheet => sheet.mapping.scope !== 'collaborator' && (sheet.mapping.client || sheet.mapping.pivot !== 'daily'))
+  const collabSheets = productionSheets.filter(sheet => sheet.mapping.scope === 'collaborator')
+  const primaryProductionSheets = new Set(clientSheets.length ? clientSheets : productionSheets)
+
+  const clientStats = new Map<string, { count: number; groups: Set<string>; inPole1: boolean }>()
+  for (const sheet of clientSheets) {
+    if (!sheet.mapping.client || !sheet.mapping.cs || !sheet.mapping.employeeId) continue
+    for (const record of sheet.records) {
+      if (isTotalRow(record)) continue
+      const raw = text(get(record, sheet.mapping, 'client'))
+      if (!raw) continue
+      const canonical = aliasLookup.get(normalizeClientName(raw)) || raw
+      const stat = clientStats.get(canonical) || { count: 0, groups: new Set<string>(), inPole1: false }
+      stat.count++
+      const group = sheet.mapping.clientGroup ? text(get(record, sheet.mapping, 'clientGroup')) : ''
+      if (group) stat.groups.add(group)
+      const cs = text(get(record, sheet.mapping, 'cs'))
+      const id = text(get(record, sheet.mapping, 'employeeId'))
+      if (normalize(cs) === CS_TARGET && employeeById.has(normalize(id))) stat.inPole1 = true
+      clientStats.set(canonical, stat)
+    }
+  }
+  const clientCandidates = [...clientStats.entries()].sort((a, b) => b[1].count - a[1].count)
+  const resolveClient = createClientResolver(
+    clientCandidates.map(([name, stat]) => ({ name, groups: [...stat.groups] })),
+    mergedAliases,
+    employeeNoise,
+    clientCandidates.filter(([, stat]) => stat.inPole1).map(([name]) => name),
+  )
+  const hasProductionClients = clientCandidates.length > 0
+
+  const productionClientCache = new Map<string, string>()
+  const resolveProductionClient = (rawClient: string, sheet: ParsedSheet): string => {
+    const raw = rawClient.trim()
+    if (sheet.mapping.client && raw) {
+      const cached = productionClientCache.get(raw)
+      if (cached) return cached
+      const aliased = aliasLookup.get(normalizeClientName(raw))
+      const result = aliased
+        ? (clientStats.has(aliased) ? aliased : resolveClient(aliased, false) || aliased)
+        : (clientStats.has(raw) ? raw : resolveClient(raw, false) || raw)
+      productionClientCache.set(raw, result)
+      return result
+    }
+    return clientFromFilename(sheet.source, employeeNoise) || 'Client non renseigné'
+  }
+
+  const controlClientCache = new Map<string, { client: string; matched: boolean }>()
+  const resolveControlClient = (rawClient: string, source: string, hasClientColumn: boolean): { client: string; matched: boolean } => {
+    const cacheKey = `${hasClientColumn ? 'C' : 'N'}|${source}\u0000${rawClient}`
+    const cached = controlClientCache.get(cacheKey)
+    if (cached) return cached
+    let result: { client: string; matched: boolean } | null = null
+    if (hasClientColumn && rawClient.trim()) {
+      const aliased = aliasLookup.get(normalizeClientName(rawClient))
+      if (aliased) result = { client: clientStats.has(aliased) ? aliased : resolveClient(aliased, false) || aliased, matched: true }
+      else {
+        const match = resolveClient(rawClient, false)
+        if (match) result = { client: match, matched: true }
+      }
+    }
+    if (!result) {
+      for (const segment of [...new Set(source.split(/[\\/]/).filter(Boolean).reverse())]) {
+        const match = resolveClient(segment, true)
+        if (match) { result = { client: match, matched: true }; break }
+      }
+    }
+    if (!result) {
+      const filenameLabel = clientFromFilename(source, employeeNoise)
+      result = filenameLabel
+        ? { client: filenameLabel, matched: !hasProductionClients }
+        : rawClient.trim() ? { client: rawClient.trim(), matched: false } : { client: 'Client non renseigné', matched: false }
+    }
+    controlClientCache.set(cacheKey, result)
+    return result
+  }
+
+  const pendingClientIssues = new Map<string, { row?: number; detail: string }>()
+  const noteUnmatchedClient = (source: string, row: number | undefined, label: string) => {
+    if (!hasProductionClients || pendingClientIssues.has(source)) return
+    const sample = label.replace(/'/g, '').trim() || 'extrait du fichier'
+    pendingClientIssues.set(source, { row, detail: `« ${label || source} » ne correspond à aucune raison sociale de la production. Ajoutez la correspondance dans Paramètres au format « ${sample};RAISON SOCIALE » (ou dans lib/client-name.ts).` })
+  }
+
+  const centreSheets = collabSheets.length ? collabSheets : clientSheets
+  const centreRowSeen = new Map<string, string>()
+  const centreDuplicates = new Map<string, { source: string; sheet: string; rows: number }>()
+  for (const sheet of centreSheets) {
+    if (!sheet.mapping.cs || !sheet.mapping.employeeId) continue
+    for (const record of sheet.records) {
+      if (isTotalRow(record)) continue
+      const cs = text(get(record, sheet.mapping, 'cs'))
+      if (normalize(cs) !== CS_TARGET) continue
+      const rawVolume = get(record, sheet.mapping, 'volume')
+      if (sheet.mapping.volume && !text(rawVolume)) continue
+      const volume = sheet.mapping.volume ? numberValue(rawVolume) : 1
+      if (!(volume > 0)) continue
+      const date = dateValue(get(record, sheet.mapping, 'date'))
+      const employeeId = text(get(record, sheet.mapping, 'employeeId'))
+      const employee = employeeName(record, sheet.mapping)
+      const contract = text(get(record, sheet.mapping, 'contract'))
+      const signature = `${normalize(employeeId)}|${normalize(employee)}|${dateKey(date)}|${volume}|${normalize(contract)}`
+      const previousSource = centreRowSeen.get(signature)
+      if (previousSource && previousSource !== sheet.source) {
+        const key = `${sheet.source}\u0000${sheet.sheet}`
+        const entry = centreDuplicates.get(key) || { source: sheet.source, sheet: sheet.sheet, rows: 0 }
+        entry.rows++
+        centreDuplicates.set(key, entry)
+        continue
+      }
+      if (!previousSource) centreRowSeen.set(signature, sheet.source)
+      centreProduction.push({
+        client: sheet.mapping.client ? text(get(record, sheet.mapping, 'client')) || 'Client non renseigné' : '',
+        employee, employeeId, date, volume, contract, cs, source: sheet.source, row: Number(record.__row) || 0,
+        ...periodFields(record, sheet.mapping, date),
+      })
+    }
+  }
+  centreDuplicates.forEach(({ source, sheet, rows }) => issues.push({ source, type: 'Doublon potentiel', detail: `${rows} ligne(s) de production Centre (feuille « ${sheet} ») déjà présente(s) dans un autre fichier : exclue(s) pour éviter un double comptage.` }))
+
+  const productionMonthSeen = new Map<string, string>()
+  const productionHashSeen = new Map<string, string>()
+  const productionDataMonths = new Map<string, Set<string>>()
+  const duplicateHashReported = new Set<string>()
+  for (const sheet of productionSheets) {
+    const scope = sheet.mapping.scope || 'client'
+    const months = new Set<string>()
+    for (const record of sheet.records) {
+      if (isTotalRow(record)) continue
+      const month = recordPeriod(record, sheet.mapping)
+      if (month) months.add(month)
+    }
+    const fileMonths = productionDataMonths.get(sheet.source) || new Set<string>()
+    months.forEach(month => fileMonths.add(month))
+    productionDataMonths.set(sheet.source, fileMonths)
+    for (const month of months) {
+      const key = `${scope}|${month}`
+      const previous = productionMonthSeen.get(key)
+      if (previous && previous !== sheet.source) issues.push({ source: sheet.source, type: 'Mois de production en double', detail: `La feuille « ${sheet.sheet} » couvre ${formatMonthLabel(month)}, déjà présent dans « ${previous} ». Vérifiez pour éviter un double comptage des volumes.` })
+      else if (!previous) productionMonthSeen.set(key, sheet.source)
+    }
+    if (sheet.fileHash) {
+      const previousHash = productionHashSeen.get(sheet.fileHash)
+      if (previousHash && previousHash !== sheet.source) {
+        const reportKey = `${sheet.fileHash}|${sheet.source}`
+        if (!duplicateHashReported.has(reportKey)) {
+          duplicateHashReported.add(reportKey)
+          issues.push({ source: sheet.source, type: 'Fichier de production identique', detail: `Contenu identique à « ${previousHash} » (même empreinte de fichier). Un seul des deux fichiers doit être conservé pour éviter un double comptage.` })
+        }
+      } else if (!previousHash) productionHashSeen.set(sheet.fileHash, sheet.source)
+    }
+  }
+  for (const [source, months] of productionDataMonths) {
+    const filenamePeriod = periodFromFilename(source)?.key || null
+    if (!filenamePeriod || !months.size || months.has(filenamePeriod)) continue
+    issues.push({ source, type: 'Période du fichier incohérente', detail: `Le nom du fichier annonce ${formatMonthLabel(filenamePeriod)}, mais les colonnes Année/Mois des données indiquent ${[...months].sort().map(formatMonthLabel).join(', ')}. La période des données est utilisée en priorité.` })
+  }
+
+  const excludedCs = new Map<string, { source: string; sheet: string; rows: number }>()
+  const outOfScope = new Map<string, { source: string; sheet: string; rows: number; volume: number }>()
+  const unknownControlEmployees = new Map<string, { source: string; label: string; count: number; reason: string }>()
+  const productionContracts = new Map<string, number>()
+  const productionRowSeen = new Map<string, { source: string; row: number }>()
+  const crossSourceProductionDuplicates = new Map<string, { source: string; other: string; rows: number; volume: number }>()
+  const controlReferenceKeys = new Set<string>()
+  const controlSignatures = new Set<string>()
+
+  const fileNameKey = (path: string) => (path.split(/[\\/]/).pop() || path).toLowerCase()
+  const hasRealFile = (target: string) => sheets.some(other => (other.kind === 'production' || other.kind === 'control') && fileNameKey(other.source) === fileNameKey(target))
+  for (const sheet of sheets) {
+    if (sheet.kind === 'shortcut') {
+      if (!hasRealFile(sheet.targetName || sheet.source)) issues.push({ source: sheet.originSource || sheet.source, type: 'Raccourci OneDrive à charger', detail: `« ${sheet.targetName || sheet.source} » est un raccourci OneDrive/SharePoint (.url) : son contenu n’est pas lisible directement par le navigateur. Téléchargez le classeur via le lien fourni puis importez-le (ou importez le dossier synchronisé) : il remplacera ce raccourci.` })
+      continue
+    }
+    if (sheet.kind === 'unknown') { issues.push({ source: sheet.source, type: 'Fichier non reconnu', detail: sheet.missing.join(', ') || 'Aucune structure exploitable détectée' }); continue }
+    if (sheet.kind !== 'production' && sheet.kind !== 'control') continue
+    if (sheet.missing.length) issues.push({ source: sheet.source, type: 'Colonnes manquantes', detail: `${sheet.sheet ? `Feuille « ${sheet.sheet} » : ` : ''}${sheet.missing.join(', ')}` })
+    if (sheet.kind === 'production' && (!sheet.mapping.employeeId || !sheet.mapping.cs)) continue
+    if (sheet.kind === 'control' && (!sheet.mapping.status || (!sheet.mapping.contract && !sheet.mapping.interim))) continue
+    if (sheet.kind === 'production' && sheet.mapping.pivot !== 'daily' && !sheet.mapping.contract) issues.push({ source: sheet.source, type: 'Contrôle des doublons limité', detail: 'Aucun numéro de contrat détecté : les doublons ne peuvent pas être supprimés de façon fiable.' })
+    if (sheet.kind === 'production' && !sheet.mapping.volume) issues.push({ source: sheet.source, type: 'Volume calculé par ligne', detail: 'Aucune colonne de volume détectée : chaque ligne de production retenue compte pour une unité.' })
+    const sheetKey = `${sheet.source}\u0000${sheet.sheet}`
+    for (const record of sheet.records) {
+      const rowNumber = Number(record.__row) || undefined
+      if (sheet.kind === 'production') {
+        if (!primaryProductionSheets.has(sheet)) continue
+        if (isTotalRow(record)) { issues.push({ source: sheet.source, row: rowNumber, type: 'Ligne ignorée', detail: `Ligne de total identifiée (feuille « ${sheet.sheet} »)` }); continue }
+        const cs = text(get(record, sheet.mapping, 'cs'))
+        if (normalize(cs) !== CS_TARGET) {
+          const entry = excludedCs.get(sheetKey) || { source: sheet.source, sheet: sheet.sheet, rows: 0 }
+          entry.rows++; excludedCs.set(sheetKey, entry)
+          continue
+        }
+        const id = text(get(record, sheet.mapping, 'employeeId'))
+        const name = employeeName(record, sheet.mapping)
+        const employee = id ? employeeById.get(normalize(id)) : findEmployee('', name).employee
+        if (!employee) {
+          const raw = get(record, sheet.mapping, 'volume')
+          const parsedVolume = sheet.mapping.volume ? numberValue(raw) : 1
+          const entry = outOfScope.get(sheetKey) || { source: sheet.source, sheet: sheet.sheet, rows: 0, volume: 0 }
+          entry.rows++; entry.volume += parsedVolume > 0 ? parsedVolume : 0
+          outOfScope.set(sheetKey, entry)
+          continue
+        }
+        const rawVolume = get(record, sheet.mapping, 'volume')
+        if (sheet.mapping.volume && !text(rawVolume)) { issues.push({ source: sheet.source, row: rowNumber, type: 'Volume absent', detail: 'La ligne de production ne contient pas de volume.' }); continue }
+        const rawVolumeText = String(rawVolume ?? '').trim()
+        const normalizedVolumeText = rawVolumeText.replace(/[\s\u00a0€$]/g, '')
+        const validVolumeText = /^[+-]?\d+(?:[,.]\d+)?$/.test(normalizedVolumeText) || /^[+-]?\d{1,3}(?:\.\d{3})+(?:,\d+)?$/.test(normalizedVolumeText)
+        if (sheet.mapping.volume && typeof rawVolume !== 'number' && !validVolumeText) { issues.push({ source: sheet.source, row: rowNumber, type: 'Volume invalide', detail: `Valeur de volume non numérique : ${rawVolumeText}` }); continue }
+        const volume = sheet.mapping.volume ? numberValue(rawVolume) : 1
+        if (volume < 0) { issues.push({ source: sheet.source, row: rowNumber, type: 'Volume invalide', detail: `Volume négatif : ${volume}` }); continue }
+        const date = dateValue(get(record, sheet.mapping, 'date'))
+        if (sheet.mapping.date && !date) issues.push({ source: sheet.source, row: rowNumber, type: 'Date absente ou invalide', detail: 'La ligne sera incluse uniquement dans les périodes globales, sans date précise.' })
+        const contract = text(get(record, sheet.mapping, 'contract'))
+        const client = resolveProductionClient(text(get(record, sheet.mapping, 'client')), sheet)
+        if (contract) {
+          const key = `${normalize(client)}|${normalize(contract)}|${normalize(employee.id)}|${dateKey(date)}`
+          const previousRow = productionContracts.get(key)
+          if (previousRow !== undefined) { issues.push({ source: sheet.source, row: rowNumber, type: 'Doublon potentiel', detail: `Production ignorée — contrat ${contract}, client ${client} (déjà présent ligne ${previousRow})` }); continue }
+          productionContracts.set(key, rowNumber || 0)
+        } else {
+          const signature = `${normalize(client)}|${normalize(employee.id)}|${dateKey(date)}|${volume}`
+          const previous = productionRowSeen.get(signature)
+          if (previous && previous.source !== sheet.source) {
+            const duplicateKey = `${sheet.source}\u0000${previous.source}`
+            const entry = crossSourceProductionDuplicates.get(duplicateKey) || { source: sheet.source, other: previous.source, rows: 0, volume: 0 }
+            entry.rows++; entry.volume += volume
+            crossSourceProductionDuplicates.set(duplicateKey, entry)
+            continue
+          }
+          if (!previous) productionRowSeen.set(signature, { source: sheet.source, row: rowNumber || 0 })
+        }
+        production.push({ client, employee: [employee.name, employee.firstName].filter(Boolean).join(' '), employeeId: employee.id, date, volume, contract, cs, source: sheet.source, row: rowNumber || 0, ...periodFields(record, sheet.mapping, date) })
+      } else {
+        const rawClient = text(get(record, sheet.mapping, 'client'))
+        const clientResolution = resolveControlClient(rawClient, sheet.source, Boolean(sheet.mapping.client))
+        const client = clientResolution.client
+        if (!clientResolution.matched) noteUnmatchedClient(sheet.source, rowNumber, clientFromFilename(sheet.source, employeeNoise) || rawClient || client)
+        const id = text(get(record, sheet.mapping, 'employeeId'))
+        const name = employeeName(record, sheet.mapping)
+        const found = findEmployee(id, name)
+        const returnEmployee = found.employee
+        if (!returnEmployee) {
+          const key = `${sheet.source}\u0000${name || id}`
+          const entry = unknownControlEmployees.get(key) || { source: sheet.source, label: name || (id ? `matricule ${id}` : ''), count: 0, reason: found.unknownReason || 'empty' }
+          entry.count++; unknownControlEmployees.set(key, entry)
+          continue
+        }
+        const statusRaw = get(record, sheet.mapping, 'status'), status = toStatus(statusRaw)
+        if (text(statusRaw) && status === 'À statuer') issues.push({ source: sheet.source, row: rowNumber, type: 'Statut inconnu', detail: text(statusRaw) })
+        const controlDate = dateValue(get(record, sheet.mapping, 'date'))
+        if (sheet.mapping.date && !controlDate) issues.push({ source: sheet.source, row: rowNumber, type: 'Date absente ou invalide', detail: 'Le contrôle reste inclus dans les périodes globales, sans date précise.' })
+        if (id && name) {
+          const nameMatch = findEmployee('', name).employee
+          if (nameMatch && normalize(nameMatch.id) !== normalize(returnEmployee.id)) issues.push({ source: sheet.source, row: rowNumber, type: 'Matricule et nom divergents', detail: `Le matricule ${id} et le nom « ${name} » désignent des collaborateurs différents.` })
+        }
+        const control: Control = { date: controlDate, client, employee: [returnEmployee.name, returnEmployee.firstName].filter(Boolean).join(' '), employeeId: returnEmployee.id, interim: text(get(record, sheet.mapping, 'interim')), contract: text(get(record, sheet.mapping, 'contract')), status, reason: text(get(record, sheet.mapping, 'reason')), comment: text(get(record, sheet.mapping, 'comment')), source: sheet.source, row: rowNumber || 0, reportedEmployeeName: name, reportedEmployeeId: id }
+        const reference = control.contract || control.interim
+        if (reference) {
+          if ((reference.match(/\d/g) || []).length >= 4) {
+            const referenceKey = `${normalize(control.client)}|${normalize(reference)}|${dateKey(control.date)}`
+            const signature = [referenceKey, normalize(returnEmployee.id), normalize(control.status), normalize(control.reason), normalize(control.comment), normalize(control.interim)].join('|')
+            if (controlSignatures.has(signature)) { issues.push({ source: sheet.source, row: rowNumber, type: 'Doublon ignoré', detail: `Ligne identique déjà comptée (référence ${reference}, client ${control.client}) : elle n’est pas recomptée.` }); continue }
+            controlSignatures.add(signature)
+            if (controlReferenceKeys.has(referenceKey)) issues.push({ source: sheet.source, row: rowNumber, type: 'Doublon potentiel', detail: `Référence ${reference}, client ${control.client} — ligne distincte conservée dans le décompte.` })
+            controlReferenceKeys.add(referenceKey)
+          }
+        } else {
+          issues.push({ source: sheet.source, row: rowNumber, type: 'Référence de contrat absente', detail: 'Le contrôle est conservé, mais ne peut pas être dédoublonné ni rapproché à la production.' })
+        }
+        controls.push(control)
+      }
+    }
+  }
+
+  excludedCs.forEach(({ source, sheet, rows }) => issues.push({ source, type: 'Lignes hors périmètre', detail: `${rows} ligne(s) de la feuille « ${sheet} » écartée(s) : le CS ne correspond pas exactement à CENTRE DE GESTION CONTRATS.` }))
+  outOfScope.forEach(({ source, sheet, rows, volume }) => issues.push({ source, type: 'Lignes hors périmètre Pôle 1', detail: `${rows} ligne(s) de la feuille « ${sheet} » écartée(s) : collaborateur hors liste Pôle 1 (volume exclu : ${volume.toLocaleString('fr-FR')}).` }))
+  crossSourceProductionDuplicates.forEach(({ source, other, rows, volume }) => issues.push({ source, type: 'Doublon potentiel', detail: `${rows} ligne(s) de production déjà présente(s) dans « ${other} » (volume exclu : ${volume.toLocaleString('fr-FR')}) : ignorée(s) pour éviter un double comptage.` }))
+  unknownControlEmployees.forEach(({ source, label, count, reason }) => {
+    const detail = reason === 'ambiguous'
+      ? `« ${label} » correspond à plusieurs collaborateurs configurés (${count} contrôle(s) écarté(s)) : précisez le nom ou le matricule.`
+      : label ? `« ${label} » ne correspond à aucun collaborateur du Pôle 1 configuré (${count} contrôle(s) écarté(s)).` : `${count} contrôle(s) sans collaborateur identifiable écarté(s).`
+    issues.push({ source, type: 'Collaborateur non reconnu', detail })
+  })
+
+  const productionByContract = new Map<string, Production[]>()
+  const productionByReference = new Map<string, Production[]>()
+  for (const item of production) if (item.contract) {
+    const key = `${normalize(item.client)}|${normalize(item.contract)}`
+    productionByContract.set(key, [...(productionByContract.get(key) || []), item])
+    productionByReference.set(normalize(item.contract), [...(productionByReference.get(normalize(item.contract)) || []), item])
+  }
+  for (const item of controls) {
+    const hasClient = clientStats.has(item.client)
+    const candidates = item.contract
+      ? hasClient ? productionByContract.get(`${normalize(item.client)}|${normalize(item.contract)}`) || [] : productionByReference.get(normalize(item.contract)) || []
+      : []
+    const dateCandidates = candidates.filter(candidate => item.date && candidate.date && dateKey(candidate.date) === dateKey(item.date))
+    const matches = dateCandidates.length ? dateCandidates : candidates
+    const employeeIds = new Set(matches.map(candidate => normalize(candidate.employeeId)))
+    const productionMatch = employeeIds.size === 1 ? matches[0] : undefined
+    if (candidates.length && employeeIds.size > 1) issues.push({ source: item.source, row: item.row, type: 'Rapprochement contrat ambigu', detail: `Plusieurs collaborateurs correspondent ${hasClient ? `au client « ${item.client} » et ` : ''}au contrat ${item.contract}.` })
+    if (productionMatch) {
+      const reportedId = item.reportedEmployeeId
+      if (reportedId && normalize(reportedId) !== normalize(productionMatch.employeeId)) {
+        issues.push({ source: item.source, row: item.row, type: 'Matricules différents entre les fichiers', detail: `Le retour indique ${reportedId}, la production indique ${productionMatch.employeeId} pour le même client et contrat. Le rapprochement collaborateur reste à vérifier.` })
+      } else {
+        const reportedName = item.reportedEmployeeName
+        if (reportedName && normalize(reportedName) !== normalize(productionMatch.employee) && findEmployee('', reportedName).employee?.id !== productionMatch.employeeId) {
+          issues.push({ source: item.source, row: item.row, type: 'Noms différents entre les fichiers', detail: `Retour : « ${reportedName} » — Production : « ${productionMatch.employee} ». Rapprochement effectué par client et numéro de contrat.` })
+        }
+        item.employee = productionMatch.employee
+        item.employeeId = productionMatch.employeeId
+        if (!hasClient) item.client = productionMatch.client
+      }
+    }
+  }
+  const scopedControls = controls.filter(item => employeeById.has(normalize(item.employeeId)))
+  if (hasProductionClients) {
+    const stillUnresolved = new Set(scopedControls.filter(item => !clientStats.has(item.client)).map(item => item.source))
+    for (const [source, issue] of pendingClientIssues) {
+      if (stillUnresolved.has(source)) issues.push({ source, row: issue.row, type: 'Client du fichier à vérifier', detail: issue.detail })
+    }
+  }
+  const productionFileMap = new Map<string, ParsedSheet[]>()
+  for (const sheet of productionSheets) productionFileMap.set(sheet.source, [...(productionFileMap.get(sheet.source) || []), sheet])
+  const productionRowsBySource = new Map<string, { rows: number; volume: number }>()
+  for (const item of production) {
+    const stats = productionRowsBySource.get(item.source) || { rows: 0, volume: 0 }
+    stats.rows++; stats.volume += item.volume
+    productionRowsBySource.set(item.source, stats)
+  }
+  const sourcesByHash = new Map<string, Set<string>>()
+  for (const sheet of productionSheets) if (sheet.fileHash) {
+    const sources = sourcesByHash.get(sheet.fileHash) || new Set<string>()
+    sources.add(sheet.source)
+    sourcesByHash.set(sheet.fileHash, sources)
+  }
+  const productionFiles: ProductionFileInfo[] = [...productionFileMap].map(([source, fileSheets]) => {
+    const dataMonths = new Set<string>()
+    for (const sheet of fileSheets) for (const month of sheetMonths(sheet)) dataMonths.add(month)
+    for (const item of production) if (item.source === source && item.monthKey) dataMonths.add(item.monthKey)
+    const months = [...dataMonths].sort()
+    const filenamePeriod = periodFromFilename(source)?.key || null
+    const stats = productionRowsBySource.get(source) || { rows: 0, volume: 0 }
+    const fileHash = fileSheets.find(sheet => sheet.fileHash)?.fileHash
+    const missingColumns = [...new Set(fileSheets.flatMap(sheet => sheet.missing.filter(missing => ['cs', 'employeeId'].includes(missing))))]
+    const blocking = fileSheets.every(sheet => !sheet.mapping.cs || !sheet.mapping.employeeId || sheet.missing.some(missing => ['cs', 'employeeId'].includes(missing)))
+    const hashSources = fileHash ? [...(sourcesByHash.get(fileHash) || [])].filter(other => other !== source) : []
+    let status: ProductionFileInfo['status'] = 'Analysé'
+    let detail = months.length ? `Mois détecté${months.length > 1 ? 's' : ''} : ${months.map(formatMonthLabel).join(', ')}` : 'Aucune période détectée dans les données.'
+    if (blocking) {
+      status = 'Invalide'
+      detail = `Colonnes obligatoires manquantes : ${missingColumns.join(', ') || 'structure de production non exploitable'}.`
+    } else if (hashSources.length) {
+      status = 'Doublon'
+      detail = `Contenu identique à « ${hashSources.join(', ')} » (empreinte de fichier).`
+    } else if (filenamePeriod && months.length && !months.includes(filenamePeriod)) {
+      status = 'Incohérence'
+      detail = `Nom du fichier : ${formatMonthLabel(filenamePeriod)} • Données : ${months.map(formatMonthLabel).join(', ')}.`
+    } else if (!months.length) {
+      status = 'Période non détectée'
+      detail = filenamePeriod ? `Nom du fichier : ${formatMonthLabel(filenamePeriod)} (colonnes Année/Mois absentes des données).` : 'Aucune période détectée dans les données ni dans le nom du fichier.'
+    } else if (filenamePeriod && months.includes(filenamePeriod)) {
+      detail = `Mois détecté${months.length > 1 ? 's' : ''} : ${months.map(formatMonthLabel).join(', ')} · cohérent avec le nom du fichier`
+    }
+    return { source, sheetCount: fileSheets.length, months, filenamePeriod, rows: stats.rows, volume: stats.volume, status, detail, fileHash }
+  }).sort((a, b) => (a.months[0] || '9999').localeCompare(b.months[0] || '9999') || a.source.localeCompare(b.source, 'fr'))
+  return { production, controls: scopedControls, issues, files: sheets, centreProduction, productionFiles }
+}

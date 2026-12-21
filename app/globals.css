@@ -580,3 +580,15 @@ button { cursor:pointer; }
   .logout-button { width:32px; padding:0; justify-content:center; }
   .logout-button span { display:none; }
 }
+
+/* Export des graphiques */
+.chart-card-heading { gap:12px; }
+.chart-export-actions { display:flex; align-items:center; gap:6px; flex:none; }
+.chart-export-btn { display:inline-flex; align-items:center; gap:5px; height:27px; padding:0 8px; border:1px solid #e1e8e4; border-radius:7px; background:#fbfcfb; color:#5e727d; font-size:10px; font-weight:600; letter-spacing:.2px; cursor:pointer; transition:background .15s, border-color .15s, color .15s; }
+.chart-export-btn:hover:not(:disabled) { background:#f1f5f2; border-color:#cfdad4; color:#24394b; }
+.chart-export-btn:disabled { opacity:.55; cursor:wait; }
+.chart-export-error { margin:6px 0 0; padding:6px 9px; border:1px solid #f0d7da; border-radius:7px; background:#fbf0f1; color:#9a4c58; font-size:10.5px; }
+@media (max-width:760px) {
+  .chart-export-btn { width:28px; padding:0; justify-content:center; }
+  .chart-export-btn span { display:none; }
+}

@@ -1,8 +1,9 @@
 'use client'
 
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { AlertCircle, ArrowDownToLine, BadgeCheck, Bell, BriefcaseBusiness, CalendarDays, Check, CheckCircle2, ChevronDown, CircleHelp, ClipboardCheck, CloudUpload, FileSpreadsheet, Filter, FolderOpen, Gauge, LayoutDashboard, ListFilter, LoaderCircle, LogOut, Menu, Plus, RefreshCw, Search, Settings2, ShieldCheck, SlidersHorizontal, Undo2, UsersRound, X } from 'lucide-react'
+import { AlertCircle, ArrowDownToLine, BadgeCheck, Bell, BriefcaseBusiness, CalendarDays, Check, CheckCircle2, ChevronDown, CircleHelp, ClipboardCheck, CloudUpload, FileCode2, FileSpreadsheet, Filter, FolderOpen, Gauge, ImageDown, LayoutDashboard, ListFilter, LoaderCircle, LogOut, Menu, Plus, RefreshCw, Search, Settings2, ShieldCheck, SlidersHorizontal, Undo2, UsersRound, X } from 'lucide-react'
 import { buildAnalysis } from '@/lib/reporting-analysis'
+import { downloadChart } from '@/lib/chart-export'
 import { buildDecisionSupport, TEAMS, type PilotAlert, type TeamId } from '@/lib/decision-support'
 import { CANCELLATION_SOURCE_CATEGORIES, cancellationEvolution, cancellationKpis, cancellationPeriod, cancellationReasonLabel } from '@/lib/cancellations'
 import { formatMonthLabel, formatMonthShort, formatPeriodRange, monthKeyOfDate, recordPeriod, sheetMonths } from '@/lib/production-period'
@@ -1225,5 +1226,46 @@ export function ReportingDashboard({ sessionExpiresAt }: { sessionExpiresAt?: nu
   </main>
 }
 
-function ChartCard({title,subtitle,children}:{title:string;subtitle:string;children:React.ReactNode}) {return <section className="chart-card"><div className="chart-card-heading"><div><h2>{title}</h2><p>{subtitle}</p></div></div>{children}</section>}
+function ChartCard({title,subtitle,children}:{title:string;subtitle:string;children:React.ReactNode}) {
+  const cardRef = useRef<HTMLElement>(null)
+  const [canExport, setCanExport] = useState(false)
+  const [exporting, setExporting] = useState<'png' | 'svg' | ''>('')
+  const [exportError, setExportError] = useState('')
+
+  useEffect(() => {
+    const node = cardRef.current
+    if (!node) return
+    const update = () => setCanExport(Boolean(node.querySelector('svg.recharts-surface')))
+    update()
+    const observer = new MutationObserver(update)
+    observer.observe(node, { childList: true, subtree: true })
+    return () => observer.disconnect()
+  }, [])
+
+  const handleExport = async (format: 'png' | 'svg') => {
+    const node = cardRef.current
+    if (!node || exporting) return
+    setExportError('')
+    setExporting(format)
+    try {
+      await downloadChart(node, { title, subtitle, format })
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : 'Export impossible.')
+    } finally {
+      setExporting('')
+    }
+  }
+
+  return <section ref={cardRef} className="chart-card">
+    <div className="chart-card-heading">
+      <div><h2>{title}</h2><p>{subtitle}</p></div>
+      {canExport && <div className="chart-export-actions">
+        <button type="button" className="chart-export-btn" onClick={() => handleExport('png')} disabled={Boolean(exporting)} aria-label={`Télécharger « ${title} » en PNG haute résolution`} title="Télécharger en PNG (haute résolution)"><ImageDown size={14}/><span>{exporting === 'png' ? '…' : 'PNG'}</span></button>
+        <button type="button" className="chart-export-btn" onClick={() => handleExport('svg')} disabled={Boolean(exporting)} aria-label={`Télécharger « ${title} » en SVG vectoriel`} title="Télécharger en SVG (vectoriel, qualité illimitée)"><FileCode2 size={14}/><span>{exporting === 'svg' ? '…' : 'SVG'}</span></button>
+      </div>}
+    </div>
+    {exportError && <p className="chart-export-error" role="alert">{exportError}</p>}
+    {children}
+  </section>
+}
 function ImportEmpty({onProduction,onReturns,onFolder}:{onProduction:()=>void;onReturns:()=>void;onFolder:()=>void}) {return <section className="import-panel"><div className="import-intro"><span className="import-icon"><FileSpreadsheet size={22}/></span><div><span className="eyebrow">DÉMARRER UNE ANALYSE</span><h2>Vos données, votre navigateur</h2><p>Importez un ou plusieurs mois de production et les retours clients. Rien n’est téléversé.</p></div></div><div className="import-steps"><button className="import-step" onClick={onProduction}><span className="step-icon"><FileSpreadsheet size={19}/></span><span><b>1. Fichiers de production</b><small>Un ou plusieurs mois · Excel ou CSV · Pôle 1</small></span><CloudUpload size={19}/></button><div className="step-connector"/><button className="import-step" onClick={onFolder}><span className="step-icon"><FolderOpen size={19}/></span><span><b>2. Dossier des retours</b><small>Sélectionner un répertoire complet</small></span><CloudUpload size={19}/></button><div className="step-connector"/><button className="import-step" onClick={onReturns}><span className="step-icon"><Plus size={19}/></span><span><b>Ou sélectionner plusieurs fichiers</b><small>Excel, CSV ou une archive ZIP</small></span><CloudUpload size={19}/></button></div><div className="import-foot"><span><ShieldCheck size={15}/>Analyse locale, sans stockage</span><span>En-têtes détectés automatiquement</span><span>OneDrive : synchronisez le dossier partagé puis importez-le en une seule fois</span></div></section>}
